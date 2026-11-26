@@ -1,0 +1,1 @@
+DROP INDEX `cofre_user_cycle`;

@@ -1,0 +1,34 @@
+import {categories,kind,cents,moneyValue,validDate,dayDiff,todayBR,status} from './finance.js';
+
+// The statement's CSV determines membership; dates only determine the observation horizon.
+export function estimateSpending(statement,today=todayBR()){
+ if(!statement?.confirmed||!validDate(statement.start)||!validDate(statement.closing)||!validDate(statement.asOf)||!validDate(today)||statement.closing<statement.start||!Array.isArray(statement.transactions))return null;
+ const statementState=status(statement,today);
+ if(statementState==='future')return null;
+ const cycleLength=dayDiff(statement.start,statement.closing)+1;
+ let observedThrough=statement.asOf;
+ if(observedThrough>today)observedThrough=today;
+ if(observedThrough>statement.closing)observedThrough=statement.closing;
+ if(observedThrough<statement.start)observedThrough=statement.start;
+ const elapsedDays=Math.max(1,dayDiff(statement.start,observedThrough)+1);
+ const remainingDays=statementState==='closed'?0:Math.max(0,dayDiff(observedThrough,statement.closing));
+ const categoryAmounts=new Map();
+ for(const transaction of statement.transactions){
+  if(kind(transaction)==='payment')continue;
+  const category=categories.includes(transaction.category)?transaction.category:'Outros';
+  categoryAmounts.set(category,(categoryAmounts.get(category)||0)+cents(transaction.amount));
+ }
+ let actualCents=0,categoryProjectedCents=0;
+ const rows=[...categoryAmounts].map(([category,amountCents])=>{
+  const projectedCents=amountCents+Math.round(Math.max(0,amountCents/elapsedDays)*remainingDays);
+  actualCents+=amountCents;categoryProjectedCents+=projectedCents;
+  return {category,actual:moneyValue(amountCents),daily:moneyValue(Math.round(amountCents/elapsedDays)),projected:moneyValue(projectedCents)};
+ }).sort((a,b)=>b.projected-a.projected||a.category.localeCompare(b.category,'pt-BR'));
+ const reservedCents=statementState==='closed'?0:cents(statement.reserved||0);
+ return {
+  state:statementState,asOf:observedThrough,elapsedDays,remainingDays,cycleDays:cycleLength,
+  lowConfidence:statementState==='open'&&elapsedDays<7,
+  stale:statementState==='open'&&statement.asOf<today,
+  actual:moneyValue(actualCents),reserved:moneyValue(reservedCents),projected:moneyValue(categoryProjectedCents+reservedCents),rows
+ };
+}
