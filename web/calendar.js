@@ -9,9 +9,9 @@ export function spendingCalendar(statement,settings,today=todayBR()){
  if(!Number.isFinite(calendarGoal)||calendarGoal<=0||!Number.isFinite(calendarReserved)||calendarReserved<0||!Number.isFinite(settings?.essentialDaily)||settings.essentialDaily<0)return null;
  if(!statement.transactions.every(transaction=>transaction&&validDate(transaction.date)&&typeof transaction.title==='string'&&Number.isFinite(transaction.amount)))return null;
  const analysis=analyze(statement,settings,today);
- const projection=estimateSpending(statement,today)?.projected??analysis.projection;
+ const projection=estimateSpending(statement,today)?.goalProjected??analysis.projection;
  const referenceDays=dayDiff(statement.start,statement.closing)+1;
- const goalCents=cents(calendarGoal),reservedCents=cents(calendarReserved),totalCents=cents(analysis.total);
+ const goalCents=cents(calendarGoal),reservedCents=cents(calendarReserved),totalCents=cents(analysis.goalTotal);
  const remainingCents=goalCents-totalCents-reservedCents;
  const baselineCents=Math.max(0,Math.floor((goalCents-reservedCents)/referenceDays));
  const coveredThrough=statement.asOf<today?statement.asOf:today;
@@ -22,8 +22,10 @@ export function spendingCalendar(statement,settings,today=todayBR()){
   if(transaction.date<=today&&(!latestTransactionDate||transaction.date>latestTransactionDate))latestTransactionDate=transaction.date;
   const value=cents(transaction.amount);
   if(transaction.date<statement.start||transaction.date>statement.closing){outsideCycleCents+=value;outsideCycleCount++}
-  let day=ledgerByDay.get(transaction.date);if(!day){day={spentCents:0,essentialCents:0,transactionCount:0};ledgerByDay.set(transaction.date,day)}
-  day.spentCents+=value;day.transactionCount++;
+  let day=ledgerByDay.get(transaction.date);if(!day){day={spentCents:0,excludedCents:0,essentialCents:0,transactionCount:0};ledgerByDay.set(transaction.date,day)}
+  day.transactionCount++;
+  if(transaction.excludeFromGoal===true){day.excludedCents+=value;continue}
+  day.spentCents+=value;
   if(kind(transaction)==='expense'&&transaction.essential===true&&['Mercado','Alimentação'].includes(transaction.category))day.essentialCents+=value;
  }
  const days=Array.from({length:referenceDays},(_,index)=>{
@@ -31,7 +33,7 @@ export function spendingCalendar(statement,settings,today=todayBR()){
   const phase=date<today?'past':date===today?'today':'future',transactionCount=ledger?.transactionCount||0,covered=date<=coveredThrough;
   // A bank snapshot timestamp is not proof that all purchases on an empty day arrived.
   const recordStatus=transactionCount>0?'received':phase==='future'?'future':bankData?'not_received':covered?'covered':'not_updated';
-  return {date,spent:moneyValue(ledger?.spentCents||0),essentialSpent:moneyValue(ledger?.essentialCents||0),transactionCount,available:null,limit:null,covered,phase,recordStatus};
+  return {date,spent:moneyValue(ledger?.spentCents||0),excludedSpent:moneyValue(ledger?.excludedCents||0),actualSpent:moneyValue((ledger?.spentCents||0)+(ledger?.excludedCents||0)),essentialSpent:moneyValue(ledger?.essentialCents||0),transactionCount,available:null,limit:null,covered,phase,recordStatus};
  });
  const closed=analysis.state==='closed';
  const daysLeft=closed?0:Math.max(1,dayDiff(today,statement.closing)+1);
@@ -72,7 +74,7 @@ export function spendingCalendar(statement,settings,today=todayBR()){
   }
  }
  return {
-  state:analysis.state,mode,goal:moneyValue(goalCents),total:moneyValue(totalCents),reserved:moneyValue(reservedCents),remaining:moneyValue(remainingCents),daysLeft,
+  state:analysis.state,mode,goal:moneyValue(goalCents),total:moneyValue(totalCents),actualTotal:analysis.total,excludedTotal:analysis.excludedTotal,reserved:moneyValue(reservedCents),remaining:moneyValue(remainingCents),daysLeft,
   baselineDaily:moneyValue(baselineCents),finalAtPlan:moneyValue(closed?totalCents:totalCents+reservedCents+plannedCents),plannedNewSpending:moneyValue(plannedCents),
   projectionWithoutAdjustment:closed?moneyValue(totalCents):projection,
   stale:analysis.stale,asOf:statement.asOf,bankData,latestTransactionDate,

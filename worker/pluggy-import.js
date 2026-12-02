@@ -152,7 +152,7 @@ function pluggyImportExactKeys(row){
 function pluggyImportEdited(row){
  if(!row||typeof row.title!=='string')return false;
  const category=suggest(row.title);
- return row.description!==undefined||(validDate(row.csvDate)&&row.csvDate!==row.date)||(typeof row.category==='string'&&row.category!==category)||(typeof row.essential==='boolean'&&row.essential!==essentialSuggestion(row.title,row.category||category));
+ return row.excludeFromGoal===true||row.description!==undefined||(validDate(row.csvDate)&&row.csvDate!==row.date)||(typeof row.category==='string'&&row.category!==category)||(typeof row.essential==='boolean'&&row.essential!==essentialSuggestion(row.title,row.category||category));
 }
 export function reconcilePluggyRows(incoming,oldRows){
  const available=new Set(oldRows.map((_,index)=>index)),matches=new Array(incoming.length).fill(null),byId=new Map();
@@ -165,7 +165,7 @@ export function reconcilePluggyRows(incoming,oldRows){
  const transactions=incoming.map((row,index)=>{
   const old=matches[index]===null?null:oldRows[matches[index]];
   if(!old)return {...row};
-  return {...row,...(validDate(old.csvDate)?{date:old.date,csvDate:old.csvDate}:{}),...(old.description!==undefined?{description:old.description}:{}),category:categories.includes(old.category)?old.category:row.category,essential:typeof old.essential==='boolean'?old.essential:row.essential};
+  return {...row,...(validDate(old.csvDate)?{date:old.date,csvDate:old.csvDate}:{}),...(old.description!==undefined?{description:old.description}:{}),...(typeof old.excludeFromGoal==='boolean'?{excludeFromGoal:old.excludeFromGoal}:{}),category:categories.includes(old.category)?old.category:row.category,essential:typeof old.essential==='boolean'?old.essential:row.essential};
  });
  return {transactions,unmatchedEditedCount:[...available].filter(index=>pluggyImportEdited(oldRows[index])).length};
 }

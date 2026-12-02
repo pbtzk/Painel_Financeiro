@@ -59,7 +59,7 @@ function pluggyHandlerStatement(group,selection,old,goal){
  if(group.rejected||!group.transactions?.length||!validDate(group.asOf)||group.asOf>todayBR())throw pluggyHandlerError('Esta fatura não tem lançamentos completos e confiáveis para importar.',422,'GROUP_REJECTED');
  if(old&&group.asOf<old.asOf)throw pluggyHandlerError('A instituição retornou dados anteriores à fatura já salva. Atualize a conexão.',409,'SNAPSHOT_OLDER');
  const reconciled=old?reconcilePluggyRows(group.transactions,old.transactions):{transactions:group.transactions.map(row=>({...row})),unmatchedEditedCount:0};
- if(reconciled.unmatchedEditedCount>0&&!selection.preserveOriginal)throw pluggyHandlerError('Há anotações ou categorias editadas sem correspondência na nova exportação. Escolha nova fatura para preservá-las.',409,'ANNOTATIONS_UNMATCHED');
+ if(reconciled.unmatchedEditedCount>0&&!selection.preserveOriginal)throw pluggyHandlerError('Há edições em compras sem correspondência na nova exportação. Escolha nova fatura para preservá-las.',409,'ANNOTATIONS_UNMATCHED');
  if(group.unassigned&&!pluggyHandlerSafeForecast(group))throw pluggyHandlerError('A fatura destes lançamentos precisa ser identificada na instituição.',422,'GROUP_UNASSIGNED');
  const confirmed=selection.confirmed!==false;
  if(!confirmed&&!pluggyHandlerSafeForecast(group))throw pluggyHandlerError('Somente uma fatura prevista identificada pode ser salva sem período confirmado.',400,'STATEMENT_INVALID');

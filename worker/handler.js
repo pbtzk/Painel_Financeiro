@@ -91,16 +91,17 @@ export async function handleData(request,env){
   if(body.expectedVersion>0){
    const previous=await db.prepare('SELECT data, version FROM cofre_statements WHERE user_id = ? AND id = ?').bind(user,id).first();
    if(!previous||previous.version!==body.expectedVersion)return json({error:'Os dados mudaram em outro dispositivo. Exporte sua cópia pendente e recarregue os dados do servidor.'},409);
-   // Older clients omit descriptions. Consume each matching purchase once, even when explicitly cleared.
+   // Older clients omit descriptions and goal exclusions. Consume each matching
+   // purchase once, even when an edit is explicitly cleared.
    const previousStatement=JSON.parse(previous.data);if(pluggy===undefined)pluggy=previousStatement.pluggy;
    const pools=new Map();
    for(const t of previousStatement.transactions){const key=transactionKey(t);if(!pools.has(key))pools.set(key,[]);pools.get(key).push(t)}
-   transactions=transactions.map(t=>{const old=pools.get(transactionKey(t))?.shift();return {...t,...(t.description===undefined&&old?.description!==undefined?{description:old.description}:{}),...(t.importId===undefined&&old?.importId?{importId:old.importId}:{})}});
+   transactions=transactions.map(t=>{const old=pools.get(transactionKey(t))?.shift();return {...t,...(t.description===undefined&&old?.description!==undefined?{description:old.description}:{}),...(t.excludeFromGoal===undefined&&typeof old?.excludeFromGoal==='boolean'?{excludeFromGoal:old.excludeFromGoal}:{}),...(t.importId===undefined&&old?.importId?{importId:old.importId}:{})}});
   }
   // Retained for compatibility; the statement ID is the only identity.
   const cycleKey=s.confirmed&&!s.archived?s.card.trim().toLowerCase()+'|'+s.start+'|'+s.closing:null;
 
-  const data={id:s.id,name:s.name,card:s.card.trim(),source:s.source,start:s.start,closing:s.closing,asOf:s.asOf,confirmed:s.confirmed,archived:s.archived,goal:s.goal,reserved:s.reserved,...(pluggy?{pluggy}:{}),transactions:transactions.map(t=>({date:t.date,...(t.importId?{importId:t.importId}:{}),...(t.csvDate?{csvDate:t.csvDate}:{}),title:t.title,...(t.description!==undefined?{description:t.description}:{}),amount:t.amount,category:t.category,essential:t.essential}))};
+  const data={id:s.id,name:s.name,card:s.card.trim(),source:s.source,start:s.start,closing:s.closing,asOf:s.asOf,confirmed:s.confirmed,archived:s.archived,goal:s.goal,reserved:s.reserved,...(pluggy?{pluggy}:{}),transactions:transactions.map(t=>({date:t.date,...(t.importId?{importId:t.importId}:{}),...(t.csvDate?{csvDate:t.csvDate}:{}),title:t.title,...(t.description!==undefined?{description:t.description}:{}),...(t.excludeFromGoal!==undefined?{excludeFromGoal:t.excludeFromGoal}:{}),amount:t.amount,category:t.category,essential:t.essential}))};
   const serialized=JSON.stringify(data),bytes=new TextEncoder().encode(serialized).length;
   if(bytes>limits.bytes)return json({error:'Fatura muito grande. Máximo de 1,8 MB após processamento.'},413);
   const usage=await db.prepare('SELECT coalesce(sum(length(CAST(data AS BLOB))), 0) AS used FROM cofre_statements WHERE user_id = ? AND id != ?').bind(user,id).first();

@@ -95,3 +95,27 @@ test('falta de fatura em um mês histórico também é explicitamente incompleta
  const prior=overviewTestBill('nov',{closing:'2026-11-13',asOf:'2026-11-20',pluggy:{accountId:'one',dueDate:'2026-11-20'}}),newOnly=overviewTestBill('dec',{pluggy:{accountId:'two',dueDate:'2026-12-07'}});
  const result=monthlyCardOverview([prior,newOnly],{...newMonth('2026-11'),cardGoal:1000},'2026-11-20',overviewTestSettings);assert.equal(result.statementCount,1);assert.equal(result.cardCount,2);assert.equal(result.missingCardCount,1);assert.equal(result.actual,100);assert.equal(result.projected,100);assert.equal(result.projectedIncomplete,true);assert.equal(result.dailyReason,'missing_card_statements');
 });
+
+test('fora da meta mantém a obrigação total e limita apenas os gastos incluídos, com fechamentos individuais',()=>{
+ const first=overviewTestBill('card-a',{closing:'2026-11-25',transactions:[overviewTestTx(200),overviewTestTx(900,'2026-11-20',{excludeFromGoal:true}),overviewTestTx(-20,'2026-11-20',{title:'Estorno especial',excludeFromGoal:true})]});
+ const second=overviewTestBill('card-b',{start:'2026-11-10',closing:'2026-12-05',transactions:[overviewTestTx(110),overviewTestTx(50,'2026-11-19',{excludeFromGoal:true})]});
+ const result=monthlyCardOverview([first,second],overviewTestMonth(),'2026-11-20',overviewTestSettings);
+ assert.equal(result.actual,1240);assert.equal(result.goalActual,310);assert.equal(result.excludedTotal,930);
+ assert.equal(result.goalProjected,510);assert.equal(result.projected,1440);assert.equal(result.remaining,690);assert.equal(result.projectedRemaining,490);assert.equal(result.progress,31);assert.equal(result.projectedProgress,51);
+ assert.equal(result.cards.find(card=>card.card==='card-a').goalActual,200);assert.equal(result.cards.find(card=>card.card==='card-a').excludedTotal,880);assert.equal(result.cards.find(card=>card.card==='card-a').projected,1130);
+ assert.equal(result.rows.find(row=>row.id==='card-b').goalProjected,260);assert.equal(result.rows.find(row=>row.id==='card-b').projected,310);
+ assert.equal(result.daily.mode,'target');assert.equal(result.daily.total,310);assert.equal(result.daily.actualTotal,1240);assert.equal(result.daily.excludedTotal,930);assert.equal(result.daily.projectionWithoutAdjustment,510);assert.equal(result.daily.finalAtPlan,1000);assert.equal(result.daily.plannedNewSpending,690);
+ const today=result.daily.days.find(day=>day.phase==='today');assert.equal(today.spent,310);assert.equal(today.excludedSpent,880);
+});
+
+test('faturas fechadas e sem período conservam separados os valores fora da meta sem extrapolação',()=>{
+ const closed=overviewTestBill('closed',{closing:'2026-11-10',reserved:500,transactions:[overviewTestTx(100,'2026-11-10'),overviewTestTx(450,'2026-11-10',{excludeFromGoal:true})]}),unconfirmed=overviewTestBill('unconfirmed',{confirmed:false,closing:null,transactions:[overviewTestTx(20),overviewTestTx(75,'2026-11-20',{excludeFromGoal:true})]});
+ const result=monthlyCardOverview([closed,unconfirmed],overviewTestMonth(),'2026-11-20',overviewTestSettings);
+ assert.equal(result.actual,645);assert.equal(result.projected,645);assert.equal(result.goalActual,120);assert.equal(result.goalProjected,120);assert.equal(result.excludedTotal,525);assert.equal(result.remaining,880);assert.equal(result.projectedRemaining,880);assert.equal(result.progress,12);assert.equal(result.daily,null);assert.equal(result.projectedIncomplete,true);
+});
+
+test('cartão sem fatura conserva valor desconhecido também na parcela da meta',()=>{
+ const old=overviewTestBill('missing',{pluggy:{accountId:'missing-account',dueDate:'2026-11-20'}});
+ const result=monthlyCardOverview([old],overviewTestMonth(),'2026-11-20',overviewTestSettings),card=result.cards[0];
+ assert.equal(card.missing,true);assert.equal(card.goalActual,null);assert.equal(card.goalProjected,null);assert.equal(card.excludedTotal,null);
+});

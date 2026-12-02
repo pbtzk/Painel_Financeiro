@@ -24,6 +24,7 @@ O código pode estar em um repositório público e o Site continuar privado. Os 
 
 - **Importar faturas:** envie o CSV do Nubank, confira cartão e datas e escolha criar uma fatura ou atualizar uma existente. Faturas antigas ficam no histórico. Períodos podem se sobrepor; os lançamentos continuam pertencendo à fatura importada.
 - **Meta do mês:** defina a meta conjunta na Visão geral. Selecione **Todos** para ver o saldo e o limite diário do conjunto dos cartões; selecione um cartão para acompanhar sua fatura.
+- **Fora da meta:** marque a opção em uma compra para desconsiderá-la na meta, na média e no limite diário. O valor continua na fatura e no orçamento mensal, e entra uma única vez na estimativa. A marcação fica salva e é mantida ao atualizar a fatura; estornos podem ser marcados separadamente.
 - **Calendário:** consulte os gastos recebidos e o disponível para novas compras. O plano ajusta os próximos dias conforme os gastos e os fechamentos. Sem datas confirmadas ou com dados incompletos, alguns limites ficam indisponíveis.
 - **Estimativa:** ative **Visualizar estimativa de gasto** para acompanhar a projeção. É uma estimativa baseada nos dados recebidos, não uma previsão garantida.
 - **Orçamento mensal:** registre salário e contas extras. Use os filtros de lançamentos e exporte os resultados quando precisar.

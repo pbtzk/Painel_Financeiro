@@ -16,19 +16,25 @@ export function estimateSpending(statement,today=todayBR()){
  for(const transaction of statement.transactions){
   if(kind(transaction)==='payment')continue;
   const category=categories.includes(transaction.category)?transaction.category:'Outros';
-  categoryAmounts.set(category,(categoryAmounts.get(category)||0)+cents(transaction.amount));
+  if(!categoryAmounts.has(category))categoryAmounts.set(category,{goalCents:0,excludedCents:0});
+  const amount=categoryAmounts.get(category);
+  if(transaction.excludeFromGoal===true)amount.excludedCents+=cents(transaction.amount);
+  else amount.goalCents+=cents(transaction.amount);
  }
- let actualCents=0,categoryProjectedCents=0;
- const rows=[...categoryAmounts].map(([category,amountCents])=>{
-  const projectedCents=amountCents+Math.round(Math.max(0,amountCents/elapsedDays)*remainingDays);
-  actualCents+=amountCents;categoryProjectedCents+=projectedCents;
-  return {category,actual:moneyValue(amountCents),daily:moneyValue(Math.round(amountCents/elapsedDays)),projected:moneyValue(projectedCents)};
+ let actualCents=0,categoryProjectedCents=0,goalActualCents=0,goalProjectedCents=0,excludedCents=0;
+ const rows=[...categoryAmounts].map(([category,amount])=>{
+  const projectedGoalCents=amount.goalCents+Math.round(Math.max(0,amount.goalCents/elapsedDays)*remainingDays);
+  // One-off exclusions remain payable, but never become a recurring daily pace.
+  const amountCents=amount.goalCents+amount.excludedCents,projectedCents=projectedGoalCents+amount.excludedCents;
+  actualCents+=amountCents;categoryProjectedCents+=projectedCents;goalActualCents+=amount.goalCents;goalProjectedCents+=projectedGoalCents;excludedCents+=amount.excludedCents;
+  return {category,actual:moneyValue(amountCents),daily:moneyValue(Math.round(amount.goalCents/elapsedDays)),projected:moneyValue(projectedCents),goalActual:moneyValue(amount.goalCents),goalProjected:moneyValue(projectedGoalCents),excludedTotal:moneyValue(amount.excludedCents)};
  }).sort((a,b)=>b.projected-a.projected||a.category.localeCompare(b.category,'pt-BR'));
  const reservedCents=statementState==='closed'?0:cents(statement.reserved||0);
  return {
   state:statementState,asOf:observedThrough,elapsedDays,remainingDays,cycleDays:cycleLength,
   lowConfidence:statementState==='open'&&elapsedDays<7,
   stale:statementState==='open'&&statement.asOf<today,
-  actual:moneyValue(actualCents),reserved:moneyValue(reservedCents),projected:moneyValue(categoryProjectedCents+reservedCents),rows
+  actual:moneyValue(actualCents),reserved:moneyValue(reservedCents),projected:moneyValue(categoryProjectedCents+reservedCents),
+  goalActual:moneyValue(goalActualCents),goalProjected:moneyValue(goalProjectedCents+reservedCents),excludedTotal:moneyValue(excludedCents),rows
  };
 }

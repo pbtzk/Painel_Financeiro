@@ -7,7 +7,7 @@ const statement=(transactions,extra={})=>({id:'projection',card:'Nubank',name:'F
 test('estimativa por categoria no primeiro dia usa o ciclo completo e sinaliza poucos dados',()=>{
  const estimate=estimateSpending(statement([transaction(100),transaction(50,'Mercado')]),'2026-11-01');
  assert.equal(estimate.elapsedDays,1);assert.equal(estimate.remainingDays,29);assert.equal(estimate.lowConfidence,true);
- assert.deepEqual(estimate.rows,[{category:'Alimentação',actual:100,daily:100,projected:3000},{category:'Mercado',actual:50,daily:50,projected:1500}]);
+ assert.deepEqual(estimate.rows,[{category:'Alimentação',actual:100,daily:100,projected:3000,goalActual:100,goalProjected:3000,excludedTotal:0},{category:'Mercado',actual:50,daily:50,projected:1500,goalActual:50,goalProjected:1500,excludedTotal:0}]);
  assert.equal(estimate.actual,150);assert.equal(estimate.projected,4500);
 });
 test('segundo dia usa a média observada de dois dias',()=>{
