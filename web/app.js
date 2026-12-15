@@ -2,7 +2,7 @@ import {setupPluggyUI} from './pluggy-ui.js';
 import {connectedCardSummaries} from './bank-summary.js';
 import {monthlyCardOverview} from './overview.js';
 import {allCardsView} from './all-cards.js';
-import {currentInvoiceChoices} from './invoice-selection.js';
+import {currentInvoiceChoices,invoiceReferenceMonth} from './invoice-selection.js';
 import {spendingCalendar} from './calendar.js';
 import {validateRecurrence,effectiveRecurrence,nextMonth,setRecurrenceChange,resolveRecurringMonth} from './recurrence.js';
 import {categoryBreakdown,budgetVisual} from './visuals.js';
@@ -15,13 +15,13 @@ const cacheKey='nosso-cofre-v2';
 const ALL_CARDS='@all';
 let state={settings:{...defaultSettings},settingsVersion:0,statements:[],months:[],recurrences:[],accountId:null},pending=new Set(),pendingMonths=new Set(),settingsPending=false,activeId=null,online=false,conflict=false,saving=null,loadFailed=false,syncError='',page=0,sort='date',direction=-1,filtered=[],importQueue=[],importDraft=null,importDuplicateId=null,importTargetManual=false,importAutoFields=null,editingId=null,timer;
 let selectedMonth=todayBR().slice(0,7),salaryEditingMonth=null,billEditingMonth=null,billEditingId=null,transactionDateEdit=null,calendarWeek=null,calendarStatementId=null,calendarTodayDate=null;
-let selectedOverviewMonth=todayBR().slice(0,7),overviewGoalEditingMonth=null;
+let selectedOverviewMonth=invoiceReferenceMonth(todayBR()),overviewGoalEditingMonth=null,overviewFollowsCycle=true,overviewCycleReference=invoiceReferenceMonth(todayBR());
 let loading=true,refreshing=false,lastRemoteReadAt=0,localEditRevision=0;
 let allCardsDisplay=null;
 const current=()=>state.statements.find(s=>s.id===activeId),today=()=>todayBR();
 const allCardsSelected=()=>activeId===ALL_CARDS,displayCurrent=()=>allCardsSelected()?allCardsDisplay?.statement:current();
 function toast(message){$('toast').textContent=message;$('toast').hidden=false;clearTimeout(timer);timer=setTimeout(()=>$('toast').hidden=true,6000)}
-function persist(){try{localStorage.setItem(cacheKey,JSON.stringify({...state,pending:[...pending],pendingMonths:[...pendingMonths],selectedMonth,selectedOverviewMonth,settingsPending,activeId}))}catch{toast('Não foi possível manter a cópia local. Baixe um backup.')}}
+function persist(){try{localStorage.setItem(cacheKey,JSON.stringify({...state,pending:[...pending],pendingMonths:[...pendingMonths],selectedMonth,selectedOverviewMonth,overviewFollowsCycle,overviewCycleReference,settingsPending,activeId}))}catch{toast('Não foi possível manter a cópia local. Baixe um backup.')}}
 function readCache(){try{const x=JSON.parse(localStorage.getItem(cacheKey));if(x&&validateSettings(x.settings)&&Array.isArray(x.statements)&&x.statements.every(validateStatement)&&(x.months||[]).every(validateMonth)&&(x.recurrences||[]).every(validateRecurrence))return x}catch{}return null}
 function syncUI(message){const hasPending=pending.size||pendingMonths.size||settingsPending;$('syncStatus').textContent=refreshing?'Atualizando…':saving?'Salvando…':conflict?'Conflito de versões':hasPending?'Alterações pendentes':online?'Salvo no servidor':'Sem conexão';$('syncStatus').classList.toggle('pending',!online||!!hasPending||conflict);$('connectionBanner').hidden=online&&!hasPending&&!conflict&&!loadFailed;$('connectionMessage').textContent=message||syncError||(conflict?'Há alterações em outro dispositivo. Baixe a cópia pendente antes de carregar os dados do servidor.':loadFailed?'Não foi possível carregar o histórico do servidor. A cópia deste navegador foi preservada.':'Alterações guardadas neste navegador, aguardando sincronização.');$('reloadCloud').hidden=!conflict;$('sync').disabled=loading||!!saving||refreshing;}
 async function api(path,options={}){const response=await fetch(path,{cache:'no-store',...options,headers:{'Content-Type':'application/json',...options.headers}});let data;try{data=await response.json()}catch{throw Error('Resposta inesperada do servidor. Atualize a página ou tente novamente.')}if(!response.ok){const error=Error(data.error||'Falha ao acessar o servidor.');error.status=response.status;error.code=data.code;throw error}return data}
@@ -56,25 +56,34 @@ async function flush(){
  }catch(error){online=false;conflict=error.status===409;syncError=error.message;syncUI(error.message);return false}
  finally{saving=null;syncUI();renderHistory();renderMonthly()}})();syncUI();return saving;
 }
-function queueStatement(statement){localEditRevision++;const i=state.statements.findIndex(s=>s.id===statement.id),oldMonth=i>=0?statementBudgetMonth(state.statements[i]):null,newReference=statementBudgetMonth(statement);if(statement.id===activeId&&validMonth(newReference)&&newReference!==oldMonth)selectedOverviewMonth=newReference;if(i===-1)state.statements.push(statement);else state.statements[i]=statement;pending.add(statement.id);persist();syncUI();render();return flush()}
+function queueStatement(statement){localEditRevision++;const i=state.statements.findIndex(s=>s.id===statement.id),oldMonth=i>=0?statementBudgetMonth(state.statements[i]):null,newReference=statementBudgetMonth(statement);if(statement.id===activeId&&validMonth(newReference)&&newReference!==oldMonth){selectedOverviewMonth=newReference;overviewFollowsCycle=false}if(i===-1)state.statements.push(statement);else state.statements[i]=statement;pending.add(statement.id);persist();syncUI();render();return flush()}
 async function migrateLegacy(){if(state.statements.length)return;let old;try{old=JSON.parse(localStorage.getItem('meu-resumo-v1'))}catch{}
  if(!old?.transactions?.length)return;const transactions=old.transactions.map(t=>({...t,category:categories.includes(t.category)?t.category:'Outros',essential:typeof t.essential==='boolean'?t.essential:essentialSuggestion(t.title,t.category)}));const dates=transactions.map(t=>t.date).sort();const id='legacy-'+(await fingerprint(transactions)).slice(0,32);const s={id,name:old.statement||'Fatura importada',source:old.statement||'Fatura anterior',card:'Nubank',start:dates[0],closing:null,asOf:dates.at(-1),confirmed:false,archived:false,goal:state.settings.goal,reserved:0,transactions,version:0};if(!validateStatement(s))return;state.statements.push(s);pending.add(s.id);activeId=s.id;persist();}
 function initialOverviewMonth(){
- const available=state.statements.filter(s=>!s.archived),open=available.find(s=>s.id===activeId&&status(s,today())==='open')||available.filter(s=>status(s,today())==='open').sort((a,b)=>a.closing.localeCompare(b.closing))[0];if(open)return statementBudgetMonth(open)||today().slice(0,7);
+ const available=state.statements.filter(s=>!s.archived),reference=invoiceReferenceMonth(today());if(available.some(s=>statementBudgetMonth(s)===reference))return reference;
+ const open=available.find(s=>s.id===activeId&&status(s,today())==='open')||available.filter(s=>status(s,today())==='open').sort((a,b)=>a.closing.localeCompare(b.closing))[0];if(open)return statementBudgetMonth(open)||today().slice(0,7);
  const months=[...new Set(available.map(statementBudgetMonth).filter(validMonth))].sort(),currentMonth=today().slice(0,7);return months.filter(month=>month<=currentMonth).at(-1)||months[0]||currentMonth;
 }
+function refreshOverviewCycle(){
+ const reference=invoiceReferenceMonth(today()),receivedReference=state.statements.some(s=>!s.archived&&statementBudgetMonth(s)===reference);
+ const advance=overviewCycleReference!==reference||selectedOverviewMonth!==reference&&receivedReference;overviewCycleReference=reference;
+ if(!overviewFollowsCycle||!advance)return;
+ const month=initialOverviewMonth();if(month===selectedOverviewMonth)return;
+ selectedOverviewMonth=month;if(!allCardsSelected())activeId=null;$('from').value='';$('to').value='';resetFilters();
+}
 async function load(){
- const cached=readCache();if(cached){state={settings:cached.settings,settingsVersion:cached.settingsVersion||0,statements:cached.statements,months:cached.months||[],recurrences:cached.recurrences||[],accountId:cached.accountId};pending=new Set(cached.pending||[]);pendingMonths=new Set(cached.pendingMonths||[]);if(validMonth(cached.selectedMonth))selectedMonth=cached.selectedMonth;if(validMonth(cached.selectedOverviewMonth))selectedOverviewMonth=cached.selectedOverviewMonth;settingsPending=!!cached.settingsPending;activeId=cached.activeId}
- try{const remote=await api('/api/data');const sameAccount=!cached?.accountId||cached.accountId===remote.accountId;const drafts=sameAccount?state.statements.filter(s=>pending.has(s.id)):[];const draftSettings=state.settings;const draftSettingsVersion=state.settingsVersion;const monthDrafts=sameAccount?state.months.filter(m=>pendingMonths.has(m.month)):[];if(!sameAccount){pending.clear();pendingMonths.clear();settingsPending=false;activeId=null}state={...remote,months:remote.months||[],recurrences:remote.recurrences||[]};
+ const cached=readCache();if(cached){state={settings:cached.settings,settingsVersion:cached.settingsVersion||0,statements:cached.statements,months:cached.months||[],recurrences:cached.recurrences||[],accountId:cached.accountId};pending=new Set(cached.pending||[]);pendingMonths=new Set(cached.pendingMonths||[]);if(validMonth(cached.selectedMonth))selectedMonth=cached.selectedMonth;if(validMonth(cached.selectedOverviewMonth))selectedOverviewMonth=cached.selectedOverviewMonth;overviewFollowsCycle=typeof cached.overviewFollowsCycle==='boolean'?cached.overviewFollowsCycle:!validMonth(cached.selectedOverviewMonth)||[today().slice(0,7),invoiceReferenceMonth(today())].includes(cached.selectedOverviewMonth);if(validMonth(cached.overviewCycleReference))overviewCycleReference=cached.overviewCycleReference;settingsPending=!!cached.settingsPending;activeId=cached.activeId}
+ try{const remote=await api('/api/data');const sameAccount=!cached?.accountId||cached.accountId===remote.accountId;const drafts=sameAccount?state.statements.filter(s=>pending.has(s.id)):[];const draftSettings=state.settings;const draftSettingsVersion=state.settingsVersion;const monthDrafts=sameAccount?state.months.filter(m=>pendingMonths.has(m.month)):[];if(!sameAccount){pending.clear();pendingMonths.clear();settingsPending=false;activeId=null;overviewFollowsCycle=true}state={...remote,months:remote.months||[],recurrences:remote.recurrences||[]};
  for(const draft of drafts){const i=state.statements.findIndex(s=>s.id===draft.id);if(i===-1)state.statements.push(draft);else state.statements[i]=draft}for(const draft of monthDrafts){const i=state.months.findIndex(m=>m.month===draft.month);if(i===-1)state.months.push(draft);else state.months[i]=draft}for(const month of pendingMonths){const draft=state.months.find(m=>m.month===month);for(const update of draft?._recurrenceUpdates||[]){const i=state.recurrences.findIndex(r=>r.id===update.rule.id);if(i===-1)state.recurrences.push(update.rule);else state.recurrences[i]=update.rule}}if(settingsPending){state.settings=draftSettings;state.settingsVersion=draftSettingsVersion}online=true;
  await migrateLegacy();lastRemoteReadAt=Date.now();persist();
  }catch(error){online=false;loadFailed=true;syncError=error.message;if(!cached)state={settings:{...defaultSettings},settingsVersion:0,statements:[],months:[],recurrences:[],accountId:null}}
- if(!validMonth(cached?.selectedOverviewMonth))selectedOverviewMonth=initialOverviewMonth();
+ if(!validMonth(cached?.selectedOverviewMonth)||overviewFollowsCycle){const month=initialOverviewMonth();if(month!==selectedOverviewMonth&&!allCardsSelected())activeId=null;selectedOverviewMonth=month}overviewCycleReference=invoiceReferenceMonth(today());
  loading=false;render();syncUI();if(online&&(pending.size||pendingMonths.size||settingsPending))await flush();
 }
 function matchesStatementPeriod(s){const closing=s.confirmed?s.closing:null;return (!$('from').value&&!$('to').value)||!!closing&&(!$('from').value||closing>=$('from').value)&&(!$('to').value||closing<=$('to').value)}
 function renderGoalBreakdown(element,transactions,goalValue,excludedValue){const hasExcluded=(transactions||[]).some(t=>t.excludeFromGoal===true&&kind(t)!=='payment');element.hidden=!hasExcluded;element.textContent=hasExcluded?`Na meta: ${money(goalValue)} · Fora da meta: ${money(excludedValue)}`:''}
 function render(){
+ refreshOverviewCycle();
  renderMonthly();
  const list=currentInvoiceChoices(state.statements,selectedOverviewMonth,today(),activeId,{includeArchived:$('showArchived').checked}).filter(matchesStatementPeriod);if(!allCardsSelected()&&!list.some(s=>s.id===activeId))activeId=list.find(s=>status(s,today())==='open')?.id||list[0]?.id||null;
  $('activeStatement').innerHTML=`<option value="${ALL_CARDS}"${allCardsSelected()?' selected':''}>Todos</option>`+list.map(s=>`<option value="${esc(s.id)}"${s.id===activeId?' selected':''}>${esc(s.card)}${s.archived?' · Arquivada':''}</option>`).join('');
@@ -182,7 +191,7 @@ function renderOverview(){
  }).join('')||'<p class="monthly-empty">Nenhuma fatura neste mês. Importe uma fatura ou atualize os bancos.</p>';
  const notices=['Mês do vencimento ou previsão do banco; para CSV, mês do fechamento.',summary.missingCardCount?summary.missingCardCount+(summary.missingCardCount===1?' cartão sem':' cartões sem')+' fatura recebida neste mês; o total está parcial.':'',summary.unconfirmedCount?summary.unconfirmedCount+(summary.unconfirmedCount===1?' fatura precisa de fechamento confirmado.':' faturas precisam de fechamento confirmado.'):'',summary.futureCount?summary.futureCount+(summary.futureCount===1?' fatura ainda não iniciou o ciclo.':' faturas ainda não iniciaram o ciclo.'):'',summary.lowConfidenceCount?'Há cartões com poucos dias de dados.':'',summary.reserved?money(summary.reserved)+' em gastos previstos já descontados do saldo.':'',summary.cards.some(card=>card.accountId)?'Compras ainda não recebidas pelos bancos podem alterar os valores.':''];$('overviewNotice').textContent=notices.filter(Boolean).join(' ');$('overviewNotice').hidden=false;
 }
-function selectInvoice(statement){if(!statement)return;const month=statementBudgetMonth(statement);if(validMonth(month))selectedOverviewMonth=month;activeId=statement.id;$('from').value='';$('to').value='';resetFilters();render();persist()}
+function selectInvoice(statement){if(!statement)return;const month=statementBudgetMonth(statement);if(validMonth(month)){selectedOverviewMonth=month;overviewFollowsCycle=month===invoiceReferenceMonth(today())}activeId=statement.id;$('from').value='';$('to').value='';resetFilters();render();persist()}
 function renderBankSummary(){
  const cards=connectedCardSummaries(state.statements,today());$('bankSummary').hidden=true;
  $('bankCards').innerHTML=cards.map(card=>`<button type="button" class="bank-card${card.statementId===activeId?' is-active':''}" data-bank-statement="${esc(card.statementId)}" aria-pressed="${card.statementId===activeId}"><span class="bank-card-top"><span class="bank-card-name">${esc(card.card)}</span><span class="bank-card-state">${esc(card.label)}</span></span><strong class="bank-card-total">${money(card.total)}</strong><span class="bank-card-reference">${card.referenceMonth?'Fatura '+esc(card.referenceMonth.split('-').reverse().join('/')):'Período a confirmar'}</span><span class="bank-card-updated">Banco atualizado até ${date(card.asOf)}</span></button>`).join('');
@@ -193,7 +202,7 @@ for(const id of ['from','to'])$(id).addEventListener('input',()=>{page=0;render(
 $('clearStatementPeriod').onclick=()=>{$('from').value='';$('to').value='';page=0;render()};
 $('activeStatement').onchange=()=>{if($('activeStatement').value===ALL_CARDS){activeId=ALL_CARDS;$('from').value='';$('to').value='';resetFilters();render();persist()}else selectInvoice(state.statements.find(s=>s.id===$('activeStatement').value))};$('showArchived').onchange=render;
 $('bankCards').onclick=e=>{const button=e.target.closest('[data-bank-statement]');if(button)selectInvoice(state.statements.find(s=>s.id===button.dataset.bankStatement&&!s.archived))};
-$('overviewMonth').onchange=()=>{const value=$('overviewMonth').value;if(!validMonth(value)){$('overviewMonth').value=selectedOverviewMonth;return}selectedOverviewMonth=value;if(!allCardsSelected())activeId=null;$('from').value='';$('to').value='';resetFilters();render();persist()};
+$('overviewMonth').onchange=()=>{const value=$('overviewMonth').value;if(!validMonth(value)){$('overviewMonth').value=selectedOverviewMonth;return}selectedOverviewMonth=value;overviewFollowsCycle=value===invoiceReferenceMonth(today());if(!allCardsSelected())activeId=null;$('from').value='';$('to').value='';resetFilters();render();persist()};
 $('overviewCards').onclick=e=>{const button=e.target.closest('[data-overview-statement],[data-overview-edit]');if(!button)return;const statement=state.statements.find(s=>s.id===(button.dataset.overviewEdit||button.dataset.overviewStatement)&&!s.archived);if(!statement)return;selectInvoice(statement);if(button.dataset.overviewEdit)showImport(statement,true)};
 $('editOverviewGoal').onclick=()=>{overviewGoalEditingMonth=selectedOverviewMonth;$('overviewGoalMonth').textContent=monthLabel(overviewGoalEditingMonth);$('overviewGoalValue').value=getMonthRecord(overviewGoalEditingMonth).cardGoal??'';$('overviewGoalError').textContent='';$('overviewGoalDialog').showModal()};
 $('overviewGoalClose').onclick=()=>{$('overviewGoalDialog').close();overviewGoalEditingMonth=null};
@@ -358,16 +367,16 @@ function backup(){download(JSON.stringify({format:'nosso-cofre-v2',exportedAt:ne
 $('backup').onclick=backup;$('downloadBackup').onclick=backup;
 async function sync({refreshBanks=false,quiet=false,background=false}={}){
  if(loading||refreshing||saving||conflict||background&&(pending.size||pendingMonths.size||settingsPending))return false;
- refreshing=true;syncUI();let bankError=null;
+ refreshing=true;syncUI();let bankError=null,bankResult=null;
  try{
   if(pending.size||pendingMonths.size||settingsPending){if(!await flush())return false}
   const revision=localEditRevision;
-  if(refreshBanks){try{const connection=await api('/api/pluggy/status');if(connection.configured)await api('/api/pluggy/sync',{method:'POST',body:'{}'})}catch(error){bankError=error}}
+  if(refreshBanks){try{const connection=await api('/api/pluggy/status');if(connection.configured)bankResult=await api('/api/pluggy/sync',{method:'POST',body:'{}'})}catch(error){bankError=error}}
   const remote=await api('/api/data');
   // An edit made while the request was in flight must stay in this browser.
   if(localEditRevision!==revision||saving||pending.size||pendingMonths.size||settingsPending||conflict||background&&document.querySelector?.('dialog[open]'))return false;
   state={...remote,months:remote.months||[],recurrences:remote.recurrences||[]};online=true;conflict=false;loadFailed=false;syncError='';lastRemoteReadAt=Date.now();persist();render();
-  if(!quiet)toast(bankError?'Histórico carregado. Não foi possível atualizar os bancos: '+bankError.message:'Dados sincronizados.');return !bankError;
+  if(!quiet){const count=value=>Number.isSafeInteger(value)&&value>=0?value:0,needsReview=count(bankResult?.needsReview),warnings=(Array.isArray(bankResult?.warnings)?bankResult.warnings:[]).filter(value=>typeof value==='string'&&value.trim());let message=bankError?'Histórico carregado. Não foi possível atualizar os bancos: '+bankError.message:bankResult?`${count(bankResult.updated)} fatura(s) atualizada(s) · ${count(bankResult.imported)} nova(s).${bankResult.unchanged!==undefined?' '+count(bankResult.unchanged)+' sem alterações.':''}`:'Dados sincronizados.';if(!bankError&&(needsReview||warnings.length))message='Atualização parcial. '+message+(needsReview?' '+needsReview+' fatura(s) precisam de revisão em Bancos.':' Confira os avisos em Bancos.')+(warnings[0]?' '+warnings[0]:'');toast(message)}return !bankError;
  }catch(error){online=false;loadFailed=true;syncError=error.message;return false}
  finally{refreshing=false;syncUI()}
 }

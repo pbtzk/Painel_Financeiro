@@ -1,6 +1,15 @@
 import {status,todayBR,validDate} from './finance.js';
 import {statementBudgetMonth,validMonth} from './monthly.js';
 
+// Day 14 still belongs to the closing cycle; the next reference starts on day 15.
+export function invoiceReferenceMonth(day=todayBR(),cutoffDay=14){
+ if(!validDate(day)||!Number.isInteger(cutoffDay)||cutoffDay<1||cutoffDay>31)return null;
+ if(Number(day.slice(8))<=cutoffDay)return day.slice(0,7);
+ let [year,month]=day.slice(0,7).split('-').map(Number);if(month===12){year++;month=1}else month++;
+ const reference=String(year).padStart(4,'0')+'-'+String(month).padStart(2,'0');
+ return validMonth(reference)?reference:null;
+}
+
 // Overview choices are references to complete invoices; no transactions are merged or filtered.
 export function currentInvoiceChoices(statements,month,today=todayBR(),preferredId=null,{includeArchived=false}={}){
  if(!validMonth(month)||!Array.isArray(statements))return [];

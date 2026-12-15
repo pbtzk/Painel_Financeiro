@@ -41,6 +41,8 @@ Somente se usar credenciais por ambiente ou agendamento, configure o proprietár
 
 **Atualizar cartões** consulta o que a Pluggy já recebeu. Uma conexão atualizada pode ainda não conter uma compra recente; a consulta não força uma nova coleta do banco. Confira a data da conexão e o último lançamento recebido. Ausência de lançamentos não comprova gasto zero.
 
+Quando houver pendências, o painel informa **Atualização parcial**. Compras editadas sem correspondência na nova exportação preservam a fatura existente para revisão em **Bancos**. Faturas idênticas são contadas como **sem alterações**, sem criar cópias nem novas versões dos registros.
+
 Para atualizar diariamente com a página fechada, peça ao Codex um agendamento do **Sites**, informando horário e fuso. Faça isso somente após configurar o proprietário e os bindings e testar a gravação/leitura na instalação publicada. O agendamento deve usar o escritor privado `/api/pluggy/automation`, com o acesso de serviço autorizado pelo Sites, sem incluir tokens ou credenciais no texto da tarefa. Verifique os agendamentos existentes para evitar duplicidade e teste a atualização antes de depender dela. Novas faturas que exigem confirmação continuam precisando de revisão.
 
 **Desconectar** remove a configuração de conexão deste Site e mantém as faturas salvas. Para revogar o consentimento bancário, faça isso também no banco ou na Pluggy.

@@ -1,7 +1,7 @@
 import {getPluggySnapshot,PluggyAPIError} from './pluggy-client.js';
 import {buildPluggyGroups,reconcilePluggyRows} from './pluggy-import.js';
 import {validateStatement,limits} from '../web/model.js';
-import {defaultSettings,todayBR,validDate,net} from '../web/finance.js';
+import {defaultSettings,todayBR,validDate,net,cents,suggest,essentialSuggestion} from '../web/finance.js';
 
 const pluggyHandlerUUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function pluggyHandlerError(message,status=400,code='REQUEST_INVALID'){const error=new Error(message);error.status=status;error.code=code;error.pluggyHandlerSafe=true;return error}
@@ -68,6 +68,78 @@ function pluggyHandlerStatement(group,selection,old,goal){
  if(new TextEncoder().encode(JSON.stringify(statement)).length>limits.bytes)throw pluggyHandlerError('A fatura excede o limite de tamanho permitido.',422,'LIMIT_EXCEEDED');
  return statement;
 }
+
+function pluggyHandlerDiagnosticEdits(row){
+ const fields=[];
+ if(row.excludeFromGoal===true)fields.push('excludeFromGoal');
+ if(row.description!==undefined)fields.push(row.description===''?'emptyDescription':'description');
+ if(validDate(row.csvDate)&&row.csvDate!==row.date)fields.push('date');
+ const category=suggest(row.title);
+ if(typeof row.category==='string'&&row.category!==category)fields.push('category');
+ if(typeof row.essential==='boolean'&&row.essential!==essentialSuggestion(row.title,row.category||category))fields.push('essential');
+ return fields;
+}
+function pluggyHandlerDiagnosticMatches(incoming,oldRows){
+ // Mirror reconciliation's two passes without copying descriptions or provider IDs.
+ const available=new Set(oldRows.map((_,index)=>index)),matches=new Array(incoming.length).fill(null),byId=new Map();
+ let matchedById=0,matchedExact=0;
+ for(const [index,row] of oldRows.entries())if(typeof row.importId==='string'&&row.importId.trim()){if(!byId.has(row.importId))byId.set(row.importId,[]);byId.get(row.importId).push(index)}
+ incoming.forEach((row,index)=>{const oldIndex=byId.get(row.importId)?.find(candidate=>available.has(candidate));if(oldIndex!==undefined){matches[index]=oldIndex;available.delete(oldIndex);matchedById++}});
+ const keys=row=>[...new Set([row.csvDate,row.date].filter(validDate))].map(date=>[date,row.title.trim().toLowerCase(),cents(row.amount)].join('|')),byExact=new Map();
+ for(const index of available)for(const key of keys(oldRows[index])){if(!byExact.has(key))byExact.set(key,[]);byExact.get(key).push(index)}
+ incoming.forEach((row,index)=>{if(matches[index]!==null)return;for(const key of keys(row)){const oldIndex=byExact.get(key)?.find(candidate=>available.has(candidate));if(oldIndex!==undefined){matches[index]=oldIndex;available.delete(oldIndex);matchedExact++;break}}});
+ const unmatched=[...available].map(index=>oldRows[index]),edited=unmatched.map(row=>({row,fields:pluggyHandlerDiagnosticEdits(row)})).filter(value=>value.fields.length);
+ const titleKey=row=>row.title.trim().toLowerCase();
+ return {matchedById,matchedExact,newIncomingCount:matches.filter(value=>value===null).length,unmatchedOldCount:unmatched.length,unmatchedEditedCount:edited.length,omittedEditedSamples:Math.max(0,edited.length-10),editedFieldCounts:edited.reduce((counts,value)=>{for(const field of value.fields)counts[field]=(counts[field]||0)+1;return counts},{}),unmatchedEdited:edited.slice(0,10).map(({row,fields})=>({date:row.date,...(row.csvDate?{originalDate:row.csvDate}:{}),title:row.title,amount:row.amount,fields,candidateCounts:{sameAmount:incoming.filter(next=>cents(next.amount)===cents(row.amount)).length,sameTitle:incoming.filter(next=>titleKey(next)===titleKey(row)).length,sameTitleAndAmount:incoming.filter(next=>titleKey(next)===titleKey(row)&&cents(next.amount)===cents(row.amount)).length}}))};
+}
+function pluggyHandlerDiagnosticCurrent(statement){return statement?{id:statement.id,name:statement.name,source:statement.source,start:statement.start,closing:statement.closing,asOf:statement.asOf,count:statement.transactions.length,total:net(statement.transactions),confirmed:statement.confirmed}:null}
+function pluggyHandlerCanonical(value){return JSON.stringify(value,(_key,item)=>item&&typeof item==='object'&&!Array.isArray(item)?Object.fromEntries(Object.keys(item).sort().map(key=>[key,item[key]])):item)}
+function pluggyHandlerSameStatement(first,second){
+ const payload=statement=>{const {version,updatedAt,...data}=statement;return pluggyHandlerCanonical(data)};
+ return payload(first)===payload(second);
+}
+
+export function pluggyHandlerDiagnostics(snapshot,groups,statements,originalBindings,goal,today=todayBR()){
+ const bindings=originalBindings.map(binding=>({...binding})),usedTargets=new Set(),reasonCounts={};
+ const month=today.slice(0,7),monthOffset=offset=>{const date=new Date(month+'-01T12:00:00Z');date.setUTCMonth(date.getUTCMonth()+offset);return date.toISOString().slice(0,7)},fromMonth=monthOffset(-2),throughMonth=monthOffset(1);
+ const rows=groups.map(group=>{
+  let binding=pluggyHandlerMatchingBinding(bindings,group),old=binding?statements.find(statement=>statement.id===binding.statementId&&!statement.archived):null;
+  const summary={card:group.card,dueDate:group.dueDate||null,forecastMonth:group.forecastMonth||null,start:group.start,closing:group.closing,asOf:group.asOf,count:group.transactions.length,total:net(group.transactions),rejected:!!group.rejected,needsReview:!!group.needsReview,warnings:(group.warnings||[]).slice(0,8),currentStatement:pluggyHandlerDiagnosticCurrent(old),reconciliation:old?pluggyHandlerDiagnosticMatches(group.transactions,old.transactions):null};
+  const outcome=(reason,action='review',extra={})=>{reasonCounts[reason]=(reasonCounts[reason]||0)+1;return {...summary,reason,action,...extra}};
+  if(binding&&!binding.auto)return outcome('MANUAL_ONLY','skip');
+  if(binding&&!old)return outcome('BINDING_TARGET_MISSING');
+  if(!binding){
+   const groupMonth=pluggyHandlerReferenceMonth(group);
+   if(bindings.some(value=>value.accountId===group.accountId&&(value.groupKey===group.key||(value.aliases||[]).includes(group.key)||group.billId&&value.billId===group.billId||groupMonth&&pluggyHandlerReferenceMonth(value)===groupMonth)))return outcome('BINDING_CONFLICT');
+   const accountBindings=bindings.filter(value=>value.auto&&value.accountId===group.accountId),knownClosings=accountBindings.map(value=>statements.find(statement=>statement.id===value.statementId)?.closing).filter(validDate).sort();
+   const safeForecast=pluggyHandlerSafeForecast(group),forecastMonths=accountBindings.map(value=>value.forecastMonth||value.dueDate?.slice(0,7)).filter(Boolean).sort(),futureForecast=safeForecast&&forecastMonths.length&&group.forecastMonth>forecastMonths.at(-1);
+   if(!accountBindings.length)return outcome('BINDING_MISSING');
+   if(group.rejected)return outcome('GROUP_REJECTED');
+   if(!futureForecast){
+    if(!knownClosings.length||!group.closing)return outcome('CLOSING_UNKNOWN');
+    if(group.closing<=knownClosings.at(-1))return outcome('HISTORICAL_GROUP_UNBOUND');
+    if(group.needsReview)return outcome('GROUP_REVIEW');
+    if(group.unassigned)return outcome('GROUP_UNASSIGNED');
+   }
+   const reference=statements.find(statement=>statement.id===accountBindings.find(value=>statements.find(statement=>statement.id===value.statementId)?.closing===knownClosings.at(-1))?.statementId)||statements.find(statement=>statement.id===accountBindings.at(-1)?.statementId);
+   try{const statement=pluggyHandlerStatement(group,{card:reference?.card||group.card,confirmed:!futureForecast,goal:reference?.goal||goal,reserved:0},null,goal);bindings.push(pluggyHandlerBind(group,statement,true,{...accountBindings[0],statementId:null}));return outcome(futureForecast?'AUTO_FORECAST_ELIGIBLE':'AUTO_NEW_ELIGIBLE','create',{wouldNeedReview:!!futureForecast})}catch(error){return outcome(error?.pluggyHandlerSafe?error.code:'STATEMENT_INVALID')}
+  }
+  const safeForecast=pluggyHandlerSafeForecast(group),canPromote=old.confirmed===false&&!group.needsReview&&!group.unassigned&&validDate(group.start)&&validDate(group.closing);
+  if(group.rejected)return outcome('GROUP_REJECTED');
+  if(group.unassigned&&!safeForecast)return outcome('GROUP_UNASSIGNED');
+  if(group.needsReview&&!safeForecast&&!(old.confirmed&&pluggyHandlerPeriodOnlyReview(group)))return outcome('GROUP_REVIEW');
+  if(!group.transactions.length)return outcome('GROUP_EMPTY');
+  if(group.asOf<old.asOf)return outcome('SNAPSHOT_OLDER');
+  if(usedTargets.has(old.id))return outcome('TARGET_DUPLICATE');
+  try{
+   const statement=pluggyHandlerStatement(group,{card:old.card,start:canPromote?group.start:old.start,closing:canPromote?group.closing:old.closing,confirmed:canPromote||old.confirmed,goal:old.goal,reserved:old.reserved},old,goal);
+   usedTargets.add(old.id);const index=bindings.findIndex(value=>value.statementId===old.id);bindings[index]=pluggyHandlerBind(group,statement,true,binding);
+   return outcome('AUTO_UPDATE_ELIGIBLE','update',{dataChanged:!pluggyHandlerSameStatement(statement,old),transactionsChanged:pluggyHandlerCanonical(statement.transactions)!==pluggyHandlerCanonical(old.transactions),snapshotChanged:statement.asOf!==old.asOf});
+  }catch(error){return outcome(error?.pluggyHandlerSafe?error.code:'STATEMENT_INVALID')}
+ });
+ const recent=rows.filter(row=>{const reference=row.forecastMonth||row.dueDate?.slice(0,7)||row.closing?.slice(0,7);return !reference||reference>=fromMonth&&reference<=throughMonth});
+ return {diagnostics:true,readOnly:true,month,fromMonth,throughMonth,version:1,providers:snapshot.items.map(({item})=>({connector:item.connector?.name||null,lastUpdatedAt:item.lastUpdatedAt,status:item.status,executionStatus:item.executionStatus})),totalGroups:rows.length,reasonCounts,eligibleUpdates:rows.filter(row=>row.action==='update').length,changedUpdates:rows.filter(row=>row.action==='update'&&row.dataChanged).length,transactionUpdates:rows.filter(row=>row.action==='update'&&row.transactionsChanged).length,eligibleImports:rows.filter(row=>row.action==='create').length,reviewGroups:rows.filter(row=>row.action==='review'||row.wouldNeedReview).length,omittedGroups:rows.length-Math.min(200,recent.length),groups:recent.slice(0,200)};
+}
 async function pluggyHandlerCommit(context,changes,nextData){
  const existing=await pluggyHandlerStatements(context.db,context.user),targetIds=new Set(changes.map(change=>change.statement.id));
  if(targetIds.size!==changes.length)throw pluggyHandlerError('Selecione somente uma origem para cada fatura.',400,'TARGET_DUPLICATE');
@@ -111,7 +183,7 @@ async function pluggyHandlerApplySelections(context,preview,statements,selection
 }
 
 export async function handlePluggy(request,env,fetcher=globalThis.fetch.bind(globalThis)){
- const path=new URL(request.url).pathname,automation=path==='/api/pluggy/automation';let user=request.headers.get('oai-authenticated-user-id');
+ const url=new URL(request.url),path=url.pathname,automation=path==='/api/pluggy/automation';let user=request.headers.get('oai-authenticated-user-id');
  if(automation){if(!env.PLUGGY_OWNER_USER_ID||user&&user!==env.PLUGGY_OWNER_USER_ID)return pluggyHandlerJSON({error:'Acesso não autorizado.'},401);user=env.PLUGGY_OWNER_USER_ID}
  if(!user)return pluggyHandlerJSON({error:'Entre com sua conta ChatGPT.'},401);
  if(!env.DB)return pluggyHandlerJSON({error:'Banco de dados indisponível.'},503);
@@ -123,6 +195,10 @@ export async function handlePluggy(request,env,fetcher=globalThis.fetch.bind(glo
   if(!request.headers.get('Content-Type')?.startsWith('application/json'))return pluggyHandlerJSON({error:'Use JSON.'},415);
   const body=await pluggyHandlerBody(request);
   if(automation&&Object.keys(body).length)throw pluggyHandlerError('A automação não aceita dados ou identificadores no corpo.');
+  if(request.method==='POST'&&(automation||path==='/api/pluggy/sync')&&url.searchParams.get('diagnostics')==='1'){
+   const record=await pluggyHandlerRead(db,user,env),config=await pluggyHandlerCredentials(record.data,user,env),snapshot=await getPluggySnapshot(config,fetcher),goal=await pluggyHandlerGoal(db,user),groups=buildPluggyGroups(snapshot,{goal}),statements=await pluggyHandlerStatements(db,user);
+   return pluggyHandlerJSON(pluggyHandlerDiagnostics(snapshot,groups,statements,record.data.bindings,goal));
+  }
   if(path.endsWith('/config')&&request.method==='PUT'){
    if(!Number.isSafeInteger(body.expectedVersion)||body.expectedVersion<0||typeof body.clientId!=='string'||!body.clientId.trim()||body.clientId.length>1000||!pluggyHandlerItemIDs(body.itemIds)||body.clientSecret!==undefined&&(typeof body.clientSecret!=='string'||body.clientSecret.length>1000))throw pluggyHandlerError('Confira credenciais, versão e de 1 a 5 IDs de conexão.');
    const record=await pluggyHandlerRead(db,user,env);if(record.version!==body.expectedVersion)throw pluggyHandlerError('A configuração mudou em outro dispositivo. Atualize a página.',409,'CONFIG_CONFLICT');
@@ -157,7 +233,7 @@ export async function handlePluggy(request,env,fetcher=globalThis.fetch.bind(glo
    await pluggyHandlerDeletePreview(env,user,body.previewId);return pluggyHandlerJSON(result);
   }
   if((path.endsWith('/sync')||automation)&&request.method==='POST'){
-   const snapshot=await getPluggySnapshot(config,fetcher),goal=await pluggyHandlerGoal(db,user),groups=buildPluggyGroups(snapshot,{goal}),statements=await pluggyHandlerStatements(db,user),changes=[],bindings=[...context.data.bindings],usedTargets=new Set(),warnings=[];let needsReview=0;
+   const snapshot=await getPluggySnapshot(config,fetcher),goal=await pluggyHandlerGoal(db,user),groups=buildPluggyGroups(snapshot,{goal}),statements=await pluggyHandlerStatements(db,user),changes=[],bindings=[...context.data.bindings],usedTargets=new Set(),warnings=[];let needsReview=0,unchanged=0;
    if(automation&&!context.data.bindings.length&&!context.data.bootstrapped&&env.PLUGGY_BOOTSTRAP_PLAN){
     let selections;try{selections=JSON.parse(env.PLUGGY_BOOTSTRAP_PLAN)}catch{throw pluggyHandlerError('O plano inicial da integração precisa ser revisado.',503,'BOOTSTRAP_INVALID')}
     if(!env.BUCKET)throw pluggyHandlerError('Armazenamento da prévia indisponível.',503,'PREVIEW_UNAVAILABLE');
@@ -180,10 +256,10 @@ export async function handlePluggy(request,env,fetcher=globalThis.fetch.bind(glo
     }
     const safeForecast=pluggyHandlerSafeForecast(group),canPromote=old.confirmed===false&&!group.needsReview&&!group.unassigned&&validDate(group.start)&&validDate(group.closing);
     if(group.rejected||(group.unassigned&&!safeForecast)||(group.needsReview&&!safeForecast&&!(old.confirmed&&pluggyHandlerPeriodOnlyReview(group)))||!group.transactions.length||group.asOf<old.asOf||usedTargets.has(old.id)){needsReview++;continue}
-    try{const statement=pluggyHandlerStatement(group,{card:old.card,start:canPromote?group.start:old.start,closing:canPromote?group.closing:old.closing,confirmed:canPromote||old.confirmed,goal:old.goal,reserved:old.reserved},old,goal);changes.push({statement,expectedVersion:old.version});usedTargets.add(old.id);const index=bindings.findIndex(b=>b.statementId===old.id);bindings[index]=pluggyHandlerBind(group,statement,true,binding)}catch(error){needsReview++;warnings.push(pluggyHandlerSafeError(error))}
+    try{const statement=pluggyHandlerStatement(group,{card:old.card,start:canPromote?group.start:old.start,closing:canPromote?group.closing:old.closing,confirmed:canPromote||old.confirmed,goal:old.goal,reserved:old.reserved},old,goal);if(pluggyHandlerSameStatement(statement,old))unchanged++;else changes.push({statement,expectedVersion:old.version});usedTargets.add(old.id);const index=bindings.findIndex(b=>b.statementId===old.id);bindings[index]=pluggyHandlerBind(group,statement,true,binding)}catch(error){needsReview++;warnings.push(pluggyHandlerSafeError(error))}
    }
    for(const binding of bindings.filter(b=>b.auto)){if(!groups.some(group=>pluggyHandlerMatchingBinding([binding],group)))warnings.push('Uma fatura vinculada não apareceu nesta consulta e foi preservada.')}
-   const oldPreview=context.data.previewId;await pluggyHandlerCommit(context,changes,{...context.data,bindings,lastSyncAt:new Date().toISOString(),lastError:needsReview?'Há faturas que precisam de revisão manual.':null,previewId:null,previewExpiresAt:null});await pluggyHandlerDeletePreview(env,user,oldPreview);return pluggyHandlerJSON({updated:changes.filter(c=>c.expectedVersion>0).length,imported:changes.filter(c=>c.expectedVersion===0).length,needsReview,warnings:[...new Set(warnings)],version:context.version});
+   const oldPreview=context.data.previewId;await pluggyHandlerCommit(context,changes,{...context.data,bindings,lastSyncAt:new Date().toISOString(),lastError:needsReview?'Há faturas que precisam de revisão manual.':null,previewId:null,previewExpiresAt:null});await pluggyHandlerDeletePreview(env,user,oldPreview);return pluggyHandlerJSON({updated:changes.filter(c=>c.expectedVersion>0).length,imported:changes.filter(c=>c.expectedVersion===0).length,unchanged,needsReview,warnings:[...new Set(warnings)],version:context.version});
   }
   return pluggyHandlerJSON({error:'Não encontrado.'},404);
  }catch(error){

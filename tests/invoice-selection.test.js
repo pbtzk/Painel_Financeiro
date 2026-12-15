@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {currentInvoiceChoices} from '../web/invoice-selection.js';
+import {currentInvoiceChoices,invoiceReferenceMonth} from '../web/invoice-selection.js';
 
 const today='2026-11-20';
 const invoice=(id,extra={})=>({id,card:'Nubank',source:'Pluggy',start:'2026-11-01',closing:'2026-11-30',asOf:today,confirmed:true,archived:false,updatedAt:'2026-11-20T12:00:00Z',transactions:[{date:'2026-11-13',title:'Compra',amount:100,category:'Mercado',essential:true}],pluggy:{accountId:'account-1',dueDate:'2026-11-30'},...extra});
@@ -49,3 +49,16 @@ test('arquivadas só entram quando são a preferência explícita e a opção fo
  assert.deepEqual(currentInvoiceChoices([chosen,other],'2026-12',today,'chosen-archive',{includeArchived:true}),[]);
 });
 test('mês inválido ou fonte ausente não inventa uma seleção',()=>{assert.deepEqual(currentInvoiceChoices([],null,today),[]);assert.deepEqual(currentInvoiceChoices(null,'2026-11',today),[]);assert.deepEqual(currentInvoiceChoices([invoice('one')],'2026-13',today),[])});
+
+test('corte 14 mantém o mês até o fechamento e avança no dia 15, inclusive na virada do ano',()=>{
+ assert.equal(invoiceReferenceMonth('2026-12-01'),'2026-12');
+ assert.equal(invoiceReferenceMonth('2026-12-14'),'2026-12');
+ assert.equal(invoiceReferenceMonth('2026-12-15'),'2027-01');
+ assert.equal(invoiceReferenceMonth('2026-12-31'),'2027-01');
+ assert.equal(invoiceReferenceMonth('2027-01-14'),'2027-01');
+ assert.equal(invoiceReferenceMonth('2027-01-15'),'2027-02');
+ assert.equal(invoiceReferenceMonth('2028-02-29'),'2028-03');
+ assert.equal(invoiceReferenceMonth('2026-06-20',20),'2026-06');
+ assert.equal(invoiceReferenceMonth('2026-06-21',20),'2026-07');
+ for(const [day,cutoff] of [['2026-02-30',14],['invalid',14],['2026-12-14',0],['2026-12-14',32],['2026-12-14',14.5]])assert.equal(invoiceReferenceMonth(day,cutoff),null);
+});
