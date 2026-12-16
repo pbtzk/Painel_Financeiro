@@ -1,11 +1,12 @@
 import {getPluggySnapshot,PluggyAPIError} from './pluggy-client.js';
-import {buildPluggyGroups,reconcilePluggyRows} from './pluggy-import.js';
+import {buildPluggyGroups,reconcilePluggyRows,pluggyImportMatchRows,pluggyImportEditedFields} from './pluggy-import.js';
 import {validateStatement,limits} from '../web/model.js';
-import {defaultSettings,todayBR,validDate,net,cents,suggest,essentialSuggestion} from '../web/finance.js';
+import {defaultSettings,todayBR,validDate,net,cents} from '../web/finance.js';
 
 const pluggyHandlerUUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function pluggyHandlerError(message,status=400,code='REQUEST_INVALID'){const error=new Error(message);error.status=status;error.code=code;error.pluggyHandlerSafe=true;return error}
 function pluggyHandlerJSON(data,status=200){return new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}})}
+function pluggyHandlerSerializeConfig(data){const {lastSyncReport,...rest}=data;return JSON.stringify(lastSyncReport?{lastSyncReport,...rest}:rest)}
 function pluggyHandlerKeyReady(env){return typeof env.PLUGGY_ENCRYPTION_KEY==='string'&&/^[a-f0-9]{64}$/i.test(env.PLUGGY_ENCRYPTION_KEY)}
 function pluggyHandlerItemIDs(value){return Array.isArray(value)&&value.length>=1&&value.length<=5&&value.every(id=>typeof id==='string'&&pluggyHandlerUUID.test(id))&&new Set(value.map(id=>id.toLowerCase())).size===value.length}
 function pluggyHandlerOwner(user,env){return typeof env.PLUGGY_OWNER_USER_ID==='string'&&!!env.PLUGGY_OWNER_USER_ID&&user===env.PLUGGY_OWNER_USER_ID}
@@ -23,7 +24,7 @@ async function pluggyHandlerCryptoKey(env){if(!pluggyHandlerKeyReady(env))throw 
 export async function pluggyHandlerEncrypt(secret,user,env){const iv=crypto.getRandomValues(new Uint8Array(12)),key=await pluggyHandlerCryptoKey(env),additionalData=new TextEncoder().encode('nosso-cofre-pluggy:'+user);const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData},key,new TextEncoder().encode(secret));return {v:1,iv:pluggyHandlerEncode(iv),ciphertext:pluggyHandlerEncode(new Uint8Array(encrypted))}}
 export async function pluggyHandlerDecrypt(encrypted,user,env){try{if(!encrypted||encrypted.v!==1||typeof encrypted.iv!=='string'||typeof encrypted.ciphertext!=='string')throw Error();const key=await pluggyHandlerCryptoKey(env),iv=pluggyHandlerBytes(encrypted.iv);if(iv.length!==12)throw Error();const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:new TextEncoder().encode('nosso-cofre-pluggy:'+user)},key,pluggyHandlerBytes(encrypted.ciphertext));return new TextDecoder().decode(clear)}catch{throw pluggyHandlerError('Não foi possível abrir a configuração segura. Salve as credenciais novamente.',503,'ENCRYPTION_INVALID')}}
 async function pluggyHandlerCredentials(data,user,env){if(data.disconnected)throw pluggyHandlerError('Configure a conexão antes de sincronizar.',409,'NOT_CONFIGURED');let secret;if(data.encrypted)secret=await pluggyHandlerDecrypt(data.encrypted,user,env);else if(data.useEnvironment)secret=pluggyHandlerEnvConfig(user,env)?.clientSecret;if(!secret||!data.clientId||!pluggyHandlerItemIDs(data.itemIds))throw pluggyHandlerError('Configure as credenciais e os IDs de conexão antes de sincronizar.',409,'NOT_CONFIGURED');return {clientId:data.clientId,clientSecret:secret,itemIds:data.itemIds}}
-function pluggyHandlerStatus(record,user,env){const data=record.data,envConfig=data.useEnvironment&&!data.disconnected?pluggyHandlerEnvConfig(user,env):null,hasSecret=!data.disconnected&&!!(data.encrypted||envConfig?.clientSecret);return {configured:hasSecret&&!!data.clientId&&pluggyHandlerItemIDs(data.itemIds),hasSecret,keyReady:pluggyHandlerKeyReady(env),clientId:data.clientId||'',itemIds:data.itemIds||[],version:record.version,lastSyncAt:data.lastSyncAt||null,lastError:data.lastError||null,bindingsCount:data.bindings.length,autoCount:data.bindings.filter(binding=>binding.auto).length,environment:!!envConfig}}
+function pluggyHandlerStatus(record,user,env){const data=record.data,envConfig=data.useEnvironment&&!data.disconnected?pluggyHandlerEnvConfig(user,env):null,hasSecret=!data.disconnected&&!!(data.encrypted||envConfig?.clientSecret);return {configured:hasSecret&&!!data.clientId&&pluggyHandlerItemIDs(data.itemIds),hasSecret,keyReady:pluggyHandlerKeyReady(env),clientId:data.clientId||'',itemIds:data.itemIds||[],version:record.version,lastSyncAt:data.lastSyncAt||null,lastError:data.lastError||null,lastSyncReport:data.lastSyncReport||null,bindingsCount:data.bindings.length,autoCount:data.bindings.filter(binding=>binding.auto).length,environment:!!envConfig}}
 async function pluggyHandlerRead(db,user,env){return pluggyHandlerDecode(await db.prepare('SELECT data, version FROM cofre_pluggy WHERE user_id = ?').bind(user).first(),user,env)}
 async function pluggyHandlerBody(request){let text;try{text=await request.text();if(new TextEncoder().encode(text).length>256000)throw Error();const body=text?JSON.parse(text):{};if(!body||typeof body!=='object'||Array.isArray(body))throw Error();return body}catch{throw pluggyHandlerError('Envie dados válidos para a integração.')}}
 async function pluggyHandlerStatements(db,user){const result=await db.prepare('SELECT id, data, version, updated_at FROM cofre_statements WHERE user_id = ?').bind(user).all();return result.results.map(row=>({...JSON.parse(row.data),version:row.version,updatedAt:row.updated_at}))}
@@ -38,10 +39,10 @@ async function pluggyHandlerAcquire(db,user,env){
  return {db,user,env,token,...pluggyHandlerDecode(row,user,env)};
 }
 async function pluggyHandlerRelease(context){await context.db.prepare('UPDATE cofre_pluggy SET lock_token = NULL, lock_until = NULL WHERE user_id = ? AND lock_token = ?').bind(context.user,context.token).run()}
-async function pluggyHandlerSaveLocked(context,data){const now=new Date().toISOString();const saved=await context.db.prepare('UPDATE cofre_pluggy SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ? AND version = ? AND lock_token = ? AND lock_until > ? RETURNING version').bind(JSON.stringify(data),now,context.user,context.version,context.token,now).first();if(!saved)throw pluggyHandlerError('A configuração mudou ou a sincronização expirou. Tente novamente.',409,'CONFIG_CONFLICT');context.version=saved.version;context.data=data;return saved.version}
+async function pluggyHandlerSaveLocked(context,data){const now=new Date().toISOString();const saved=await context.db.prepare('UPDATE cofre_pluggy SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ? AND version = ? AND lock_token = ? AND lock_until > ? RETURNING version').bind(pluggyHandlerSerializeConfig(data),now,context.user,context.version,context.token,now).first();if(!saved)throw pluggyHandlerError('A configuração mudou ou a sincronização expirou. Tente novamente.',409,'CONFIG_CONFLICT');context.version=saved.version;context.data=data;return saved.version}
 function pluggyHandlerSafeError(error){return error instanceof PluggyAPIError||error?.pluggyHandlerSafe===true?error.message:'Não foi possível concluir a integração. Os dados existentes foram mantidos.'}
 function pluggyHandlerBank(value){const normalized=String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();return normalized.match(/nubank|itau|bradesco|santander|inter\b|c6\b|caixa|banco do brasil|btg|picpay|mercado pago|neon|next\b|safra|sicredi|sicoob/)?.[0]||null}
-function pluggyHandlerReferenceMonth(value){const month=value.forecastMonth||value.dueDate?.slice(0,7);return typeof month==='string'&&/^\d{4}-(0[1-9]|1[0-2])$/.test(month)?month:null}
+function pluggyHandlerReferenceMonth(value){const month=validDate(value.dueDate)?value.dueDate.slice(0,7):value.forecastMonth;return typeof month==='string'&&/^\d{4}-(0[1-9]|1[0-2])$/.test(month)?month:null}
 function pluggyHandlerMatchingBinding(bindings,group){
  const exact=bindings.filter(binding=>binding.accountId===group.accountId&&(binding.groupKey===group.key||(binding.aliases||[]).includes(group.key)));
  if(exact.length===1)return exact[0];if(exact.length>1)return null;
@@ -69,28 +70,11 @@ function pluggyHandlerStatement(group,selection,old,goal){
  return statement;
 }
 
-function pluggyHandlerDiagnosticEdits(row){
- const fields=[];
- if(row.excludeFromGoal===true)fields.push('excludeFromGoal');
- if(row.description!==undefined)fields.push(row.description===''?'emptyDescription':'description');
- if(validDate(row.csvDate)&&row.csvDate!==row.date)fields.push('date');
- const category=suggest(row.title);
- if(typeof row.category==='string'&&row.category!==category)fields.push('category');
- if(typeof row.essential==='boolean'&&row.essential!==essentialSuggestion(row.title,row.category||category))fields.push('essential');
- return fields;
-}
 function pluggyHandlerDiagnosticMatches(incoming,oldRows){
- // Mirror reconciliation's two passes without copying descriptions or provider IDs.
- const available=new Set(oldRows.map((_,index)=>index)),matches=new Array(incoming.length).fill(null),byId=new Map();
- let matchedById=0,matchedExact=0;
- for(const [index,row] of oldRows.entries())if(typeof row.importId==='string'&&row.importId.trim()){if(!byId.has(row.importId))byId.set(row.importId,[]);byId.get(row.importId).push(index)}
- incoming.forEach((row,index)=>{const oldIndex=byId.get(row.importId)?.find(candidate=>available.has(candidate));if(oldIndex!==undefined){matches[index]=oldIndex;available.delete(oldIndex);matchedById++}});
- const keys=row=>[...new Set([row.csvDate,row.date].filter(validDate))].map(date=>[date,row.title.trim().toLowerCase(),cents(row.amount)].join('|')),byExact=new Map();
- for(const index of available)for(const key of keys(oldRows[index])){if(!byExact.has(key))byExact.set(key,[]);byExact.get(key).push(index)}
- incoming.forEach((row,index)=>{if(matches[index]!==null)return;for(const key of keys(row)){const oldIndex=byExact.get(key)?.find(candidate=>available.has(candidate));if(oldIndex!==undefined){matches[index]=oldIndex;available.delete(oldIndex);matchedExact++;break}}});
- const unmatched=[...available].map(index=>oldRows[index]),edited=unmatched.map(row=>({row,fields:pluggyHandlerDiagnosticEdits(row)})).filter(value=>value.fields.length);
+ const {matches,unmatchedOldIndices,matchedById,matchedExact,matchedNormalized}=pluggyImportMatchRows(incoming,oldRows);
+ const unmatched=unmatchedOldIndices.map(index=>oldRows[index]),edited=unmatched.map(row=>({row,fields:pluggyImportEditedFields(row)})).filter(value=>value.fields.length);
  const titleKey=row=>row.title.trim().toLowerCase();
- return {matchedById,matchedExact,newIncomingCount:matches.filter(value=>value===null).length,unmatchedOldCount:unmatched.length,unmatchedEditedCount:edited.length,omittedEditedSamples:Math.max(0,edited.length-10),editedFieldCounts:edited.reduce((counts,value)=>{for(const field of value.fields)counts[field]=(counts[field]||0)+1;return counts},{}),unmatchedEdited:edited.slice(0,10).map(({row,fields})=>({date:row.date,...(row.csvDate?{originalDate:row.csvDate}:{}),title:row.title,amount:row.amount,fields,candidateCounts:{sameAmount:incoming.filter(next=>cents(next.amount)===cents(row.amount)).length,sameTitle:incoming.filter(next=>titleKey(next)===titleKey(row)).length,sameTitleAndAmount:incoming.filter(next=>titleKey(next)===titleKey(row)&&cents(next.amount)===cents(row.amount)).length}}))};
+ return {matchedById,matchedExact,matchedNormalized,newIncomingCount:matches.filter(value=>value===null).length,unmatchedOldCount:unmatched.length,unmatchedEditedCount:edited.length,omittedEditedSamples:Math.max(0,edited.length-10),editedFieldCounts:edited.reduce((counts,value)=>{for(const field of value.fields)counts[field]=(counts[field]||0)+1;return counts},{}),unmatchedEdited:edited.slice(0,10).map(({row,fields})=>({date:row.date,...(row.csvDate?{originalDate:row.csvDate}:{}),title:row.title,amount:row.amount,fields,candidateCounts:{sameAmount:incoming.filter(next=>cents(next.amount)===cents(row.amount)).length,sameTitle:incoming.filter(next=>titleKey(next)===titleKey(row)).length,sameTitleAndAmount:incoming.filter(next=>titleKey(next)===titleKey(row)&&cents(next.amount)===cents(row.amount)).length}}))};
 }
 function pluggyHandlerDiagnosticCurrent(statement){return statement?{id:statement.id,name:statement.name,source:statement.source,start:statement.start,closing:statement.closing,asOf:statement.asOf,count:statement.transactions.length,total:net(statement.transactions),confirmed:statement.confirmed}:null}
 function pluggyHandlerCanonical(value){return JSON.stringify(value,(_key,item)=>item&&typeof item==='object'&&!Array.isArray(item)?Object.fromEntries(Object.keys(item).sort().map(key=>[key,item[key]])):item)}
@@ -112,7 +96,7 @@ export function pluggyHandlerDiagnostics(snapshot,groups,statements,originalBind
    const groupMonth=pluggyHandlerReferenceMonth(group);
    if(bindings.some(value=>value.accountId===group.accountId&&(value.groupKey===group.key||(value.aliases||[]).includes(group.key)||group.billId&&value.billId===group.billId||groupMonth&&pluggyHandlerReferenceMonth(value)===groupMonth)))return outcome('BINDING_CONFLICT');
    const accountBindings=bindings.filter(value=>value.auto&&value.accountId===group.accountId),knownClosings=accountBindings.map(value=>statements.find(statement=>statement.id===value.statementId)?.closing).filter(validDate).sort();
-   const safeForecast=pluggyHandlerSafeForecast(group),forecastMonths=accountBindings.map(value=>value.forecastMonth||value.dueDate?.slice(0,7)).filter(Boolean).sort(),futureForecast=safeForecast&&forecastMonths.length&&group.forecastMonth>forecastMonths.at(-1);
+   const safeForecast=pluggyHandlerSafeForecast(group),forecastMonths=accountBindings.map(pluggyHandlerReferenceMonth).filter(Boolean).sort(),futureForecast=safeForecast&&forecastMonths.length&&group.forecastMonth>forecastMonths.at(-1);
    if(!accountBindings.length)return outcome('BINDING_MISSING');
    if(group.rejected)return outcome('GROUP_REJECTED');
    if(!futureForecast){
@@ -137,8 +121,22 @@ export function pluggyHandlerDiagnostics(snapshot,groups,statements,originalBind
    return outcome('AUTO_UPDATE_ELIGIBLE','update',{dataChanged:!pluggyHandlerSameStatement(statement,old),transactionsChanged:pluggyHandlerCanonical(statement.transactions)!==pluggyHandlerCanonical(old.transactions),snapshotChanged:statement.asOf!==old.asOf});
   }catch(error){return outcome(error?.pluggyHandlerSafe?error.code:'STATEMENT_INVALID')}
  });
- const recent=rows.filter(row=>{const reference=row.forecastMonth||row.dueDate?.slice(0,7)||row.closing?.slice(0,7);return !reference||reference>=fromMonth&&reference<=throughMonth});
+ const recent=rows.filter(row=>{const reference=pluggyHandlerReferenceMonth(row)||row.closing?.slice(0,7);return !reference||reference>=fromMonth&&reference<=throughMonth});
  return {diagnostics:true,readOnly:true,month,fromMonth,throughMonth,version:1,providers:snapshot.items.map(({item})=>({connector:item.connector?.name||null,lastUpdatedAt:item.lastUpdatedAt,status:item.status,executionStatus:item.executionStatus})),totalGroups:rows.length,reasonCounts,eligibleUpdates:rows.filter(row=>row.action==='update').length,changedUpdates:rows.filter(row=>row.action==='update'&&row.dataChanged).length,transactionUpdates:rows.filter(row=>row.action==='update'&&row.transactionsChanged).length,eligibleImports:rows.filter(row=>row.action==='create').length,reviewGroups:rows.filter(row=>row.action==='review'||row.wouldNeedReview).length,omittedGroups:rows.length-Math.min(200,recent.length),groups:recent.slice(0,200)};
+}
+
+export function pluggyHandlerCompactReport(diagnostics,at=new Date().toISOString()){
+ const month=diagnostics.month,nextDate=new Date(month+'-01T12:00:00Z');nextDate.setUTCMonth(nextDate.getUTCMonth()+1);const nextMonth=nextDate.toISOString().slice(0,7);
+ const reference=row=>pluggyHandlerReferenceMonth(row)||row.closing?.slice(0,7)||null;
+ const recent=row=>reference(row)===month||reference(row)===nextMonth;
+ const priority=row=>recent(row)&&row.reason==='ANNOTATIONS_UNMATCHED'&&row.currentStatement?0:reference(row)===month&&row.action==='review'?1:reference(row)===nextMonth&&row.action==='review'?2:recent(row)&&row.action==='skip'?3:recent(row)?4:10+(row.action==='review'?0:1);
+ const compact=row=>({card:String(row.card||'Cartão').slice(0,80),month:reference(row),reason:row.reason,sourceAsOf:row.asOf||null,savedAsOf:row.currentStatement?.asOf||null,providerTotal:row.total,savedTotal:row.currentStatement?.total??null,incomingCount:row.count,savedCount:row.currentStatement?.count??null,unmatchedEdited:row.reconciliation?.unmatchedEditedCount||0,fields:row.reconciliation?.editedFieldCounts||{},samples:(row.reconciliation?.unmatchedEdited||[]).slice(0,3).map(sample=>({date:sample.date,title:String(sample.title||'').slice(0,64),amount:sample.amount,fields:sample.fields,candidateCounts:{sameAmount:sample.candidateCounts?.sameAmount||0,sameTitle:sample.candidateCounts?.sameTitle||0,sameTitleAndAmount:sample.candidateCounts?.sameTitleAndAmount||0}}))});
+ const rows=[...(diagnostics.groups||[])].sort((a,b)=>priority(a)-priority(b)||Number(reference(b)===month)-Number(reference(a)===month)||(reference(b)||'').localeCompare(reference(a)||'')||String(a.card||'').localeCompare(String(b.card||''))),entries=rows.slice(0,8).map(compact);
+ const primary=entries[0]?structuredClone(entries[0]):null;
+ // Keep the first blocked invoice readable even when an administration tool
+ // truncates large JSON cells. The complete bounded entries remain available.
+ while(primary&&new TextEncoder().encode(JSON.stringify(primary)).length>1300&&primary.samples.length)primary.samples.pop();
+ return {at,month,primary,reasonCounts:{...(diagnostics.reasonCounts||{})},totalGroups:diagnostics.totalGroups,reviewGroups:diagnostics.reviewGroups,changedUpdates:diagnostics.changedUpdates,transactionUpdates:diagnostics.transactionUpdates,entries,omittedGroups:Math.max(0,(diagnostics.totalGroups||0)-entries.length)};
 }
 async function pluggyHandlerCommit(context,changes,nextData){
  const existing=await pluggyHandlerStatements(context.db,context.user),targetIds=new Set(changes.map(change=>change.statement.id));
@@ -149,10 +147,10 @@ async function pluggyHandlerCommit(context,changes,nextData){
  const keptBytes=existing.filter(s=>!targetIds.has(s.id)).reduce((sum,s)=>{const {version,updatedAt,...data}=s;return sum+new TextEncoder().encode(JSON.stringify(data)).length},0),nextBytes=serialized.reduce((sum,s)=>sum+new TextEncoder().encode(s.data).length,0);
  if(keptBytes+nextBytes>limits.accountBytes)throw pluggyHandlerError('O histórico ultrapassaria o limite de 10 MB. Os dados existentes foram mantidos.',422,'LIMIT_EXCEEDED');
  const operation=crypto.randomUUID(),data={...nextData,lastOperation:operation},now=new Date().toISOString(),payload=JSON.stringify(serialized);
- if(new TextEncoder().encode(JSON.stringify(data)).length>256000)throw pluggyHandlerError('Limite de configuração da integração atingido.',422,'LIMIT_EXCEEDED');
+ if(new TextEncoder().encode(pluggyHandlerSerializeConfig(data)).length>256000)throw pluggyHandlerError('Limite de configuração da integração atingido.',422,'LIMIT_EXCEEDED');
  // Every version and both quotas are checked before this transaction can bind an operation token.
  const guard=" AND NOT EXISTS (SELECT 1 FROM json_each(?) incoming LEFT JOIN cofre_statements s ON s.user_id = ? AND s.id = json_extract(incoming.value, '$.id') WHERE coalesce(s.version, 0) != json_extract(incoming.value, '$.expectedVersion')) AND (SELECT count(*) FROM cofre_statements WHERE user_id = ? AND id NOT IN (SELECT json_extract(value, '$.id') FROM json_each(?))) + json_array_length(?) <= ? AND (SELECT coalesce(sum(length(CAST(data AS BLOB))),0) FROM cofre_statements WHERE user_id = ? AND id NOT IN (SELECT json_extract(value, '$.id') FROM json_each(?))) + (SELECT coalesce(sum(length(CAST(json_extract(value,'$.data') AS BLOB))),0) FROM json_each(?)) <= ?";
- const configWrite=context.db.prepare('UPDATE cofre_pluggy SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ? AND version = ? AND lock_token = ? AND lock_until > ?'+guard+' RETURNING version').bind(JSON.stringify(data),now,context.user,context.version,context.token,now,payload,context.user,context.user,payload,payload,limits.statements,context.user,payload,payload,limits.accountBytes);
+ const configWrite=context.db.prepare('UPDATE cofre_pluggy SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ? AND version = ? AND lock_token = ? AND lock_until > ?'+guard+' RETURNING version').bind(pluggyHandlerSerializeConfig(data),now,context.user,context.version,context.token,now,payload,context.user,context.user,payload,payload,limits.statements,context.user,payload,payload,limits.accountBytes);
  if(!changes.length){const result=await configWrite.first();if(!result)throw pluggyHandlerError('Os dados mudaram durante a sincronização. Tente novamente.',409,'STATEMENT_CONFLICT');context.version=result.version;context.data=data;return}
  const sql="WITH incoming AS MATERIALIZED (SELECT json_extract(value,'$.id') AS id, json_extract(value,'$.data') AS data, json_extract(value,'$.expectedVersion') AS expected_version FROM json_each(?)), allowed AS MATERIALIZED (SELECT 1 AS ok WHERE EXISTS (SELECT 1 FROM cofre_pluggy WHERE user_id = ? AND version = ? AND lock_token = ? AND lock_until > ? AND json_extract(data,'$.lastOperation') = ?)) INSERT INTO cofre_statements (user_id,id,cycle_key,data,version,updated_at) SELECT ?,incoming.id,NULL,incoming.data,incoming.expected_version+1,? FROM incoming CROSS JOIN allowed WHERE 1 ON CONFLICT(user_id,id) DO UPDATE SET data = excluded.data, version = excluded.version, updated_at = excluded.updated_at RETURNING id,version";
  const bulk=context.db.prepare(sql).bind(payload,context.user,context.version+1,context.token,now,operation,context.user,now);
@@ -205,7 +203,7 @@ export async function handlePluggy(request,env,fetcher=globalThis.fetch.bind(glo
    let secret=body.clientSecret?.trim();if(!secret){if(record.data.clientId!==body.clientId.trim())throw pluggyHandlerError('Informe a chave secreta ao trocar o identificador do cliente.');secret=(await pluggyHandlerCredentials(record.data,user,env)).clientSecret}
    const encrypted=await pluggyHandlerEncrypt(secret,user,env),sameClient=record.data.clientId===body.clientId.trim(),items=body.itemIds.map(id=>id.toLowerCase());
    const data={...record.data,clientId:body.clientId.trim(),itemIds:items,encrypted,useEnvironment:false,disconnected:false,bindings:sameClient?record.data.bindings.filter(binding=>items.includes(String(binding.itemId).toLowerCase())):[],previewId:null,previewExpiresAt:null,lastError:null};
-   const now=new Date().toISOString();const result=body.expectedVersion===0?await db.prepare('INSERT OR IGNORE INTO cofre_pluggy (user_id,data,version,updated_at) VALUES (?,?,1,?) RETURNING version').bind(user,JSON.stringify(data),now).first():await db.prepare('UPDATE cofre_pluggy SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ? AND version = ? AND (lock_token IS NULL OR lock_until <= ?) RETURNING version').bind(JSON.stringify(data),now,user,body.expectedVersion,now).first();
+   const now=new Date().toISOString();const result=body.expectedVersion===0?await db.prepare('INSERT OR IGNORE INTO cofre_pluggy (user_id,data,version,updated_at) VALUES (?,?,1,?) RETURNING version').bind(user,pluggyHandlerSerializeConfig(data),now).first():await db.prepare('UPDATE cofre_pluggy SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ? AND version = ? AND (lock_token IS NULL OR lock_until <= ?) RETURNING version').bind(pluggyHandlerSerializeConfig(data),now,user,body.expectedVersion,now).first();
    if(!result)throw pluggyHandlerError('A configuração mudou ou existe uma sincronização em andamento.',409,'CONFIG_CONFLICT');await pluggyHandlerDeletePreview(env,user,record.data.previewId);return pluggyHandlerJSON(pluggyHandlerStatus({data,version:result.version},user,env));
   }
   context=await pluggyHandlerAcquire(db,user,env);
@@ -234,6 +232,7 @@ export async function handlePluggy(request,env,fetcher=globalThis.fetch.bind(glo
   }
   if((path.endsWith('/sync')||automation)&&request.method==='POST'){
    const snapshot=await getPluggySnapshot(config,fetcher),goal=await pluggyHandlerGoal(db,user),groups=buildPluggyGroups(snapshot,{goal}),statements=await pluggyHandlerStatements(db,user),changes=[],bindings=[...context.data.bindings],usedTargets=new Set(),warnings=[];let needsReview=0,unchanged=0;
+   context.data={...context.data,lastSyncReport:pluggyHandlerCompactReport(pluggyHandlerDiagnostics(snapshot,groups,statements,context.data.bindings,goal))};
    if(automation&&!context.data.bindings.length&&!context.data.bootstrapped&&env.PLUGGY_BOOTSTRAP_PLAN){
     let selections;try{selections=JSON.parse(env.PLUGGY_BOOTSTRAP_PLAN)}catch{throw pluggyHandlerError('O plano inicial da integração precisa ser revisado.',503,'BOOTSTRAP_INVALID')}
     if(!env.BUCKET)throw pluggyHandlerError('Armazenamento da prévia indisponível.',503,'PREVIEW_UNAVAILABLE');
@@ -249,7 +248,7 @@ export async function handlePluggy(request,env,fetcher=globalThis.fetch.bind(glo
     if(!binding){
      const groupMonth=pluggyHandlerReferenceMonth(group);if(bindings.some(b=>b.accountId===group.accountId&&(b.groupKey===group.key||(b.aliases||[]).includes(group.key)||group.billId&&b.billId===group.billId||groupMonth&&pluggyHandlerReferenceMonth(b)===groupMonth))){needsReview++;continue}
      const accountBindings=bindings.filter(b=>b.auto&&b.accountId===group.accountId),knownClosings=accountBindings.map(b=>statements.find(s=>s.id===b.statementId)?.closing).filter(validDate).sort();
-     const safeForecast=pluggyHandlerSafeForecast(group),forecastMonths=accountBindings.map(b=>b.forecastMonth||b.dueDate?.slice(0,7)).filter(Boolean).sort(),futureForecast=safeForecast&&forecastMonths.length&&group.forecastMonth>forecastMonths.at(-1);
+     const safeForecast=pluggyHandlerSafeForecast(group),forecastMonths=accountBindings.map(pluggyHandlerReferenceMonth).filter(Boolean).sort(),futureForecast=safeForecast&&forecastMonths.length&&group.forecastMonth>forecastMonths.at(-1);
      if(!accountBindings.length||group.rejected||(!futureForecast&&(!knownClosings.length||!group.closing||group.closing<=knownClosings.at(-1)||group.needsReview||group.unassigned))){needsReview++;continue}
      const reference=statements.find(s=>s.id===accountBindings.find(b=>statements.find(s=>s.id===b.statementId)?.closing===knownClosings.at(-1))?.statementId)||statements.find(s=>s.id===accountBindings.at(-1)?.statementId);old=null;binding={...accountBindings[0],statementId:null};
      try{const statement=pluggyHandlerStatement(group,{card:reference?.card||group.card,confirmed:!futureForecast,goal:reference?.goal||goal,reserved:0},null,goal);changes.push({statement,expectedVersion:0});bindings.push(pluggyHandlerBind(group,statement,true,binding));if(futureForecast)needsReview++}catch{needsReview++}continue;

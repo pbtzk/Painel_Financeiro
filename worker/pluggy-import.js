@@ -149,23 +149,75 @@ function pluggyImportExactKeys(row){
  if(!row||typeof row.title!=='string'||!Number.isFinite(row.amount))return [];
  return [...new Set([row.csvDate,row.date].filter(validDate))].map(date=>[date,row.title.trim().toLowerCase(),cents(row.amount)].join('|'));
 }
-function pluggyImportEdited(row){
- if(!row||typeof row.title!=='string')return false;
+export function pluggyImportEditedFields(row){
+ if(!row||typeof row.title!=='string')return [];
+ const fields=[];
+ if(row.excludeFromGoal===true)fields.push('excludeFromGoal');
+ // Exported CSVs contain an empty description cell for ordinary purchases.
+ // An absent purchase cannot lose a note when that note has no content.
+ if(typeof row.description==='string'&&row.description.trim())fields.push('description');
+ if(validDate(row.csvDate)&&row.csvDate!==row.date)fields.push('date');
  const category=suggest(row.title);
- return row.excludeFromGoal===true||row.description!==undefined||(validDate(row.csvDate)&&row.csvDate!==row.date)||(typeof row.category==='string'&&row.category!==category)||(typeof row.essential==='boolean'&&row.essential!==essentialSuggestion(row.title,row.category||category));
+ if(typeof row.category==='string'&&row.category!==category)fields.push('category');
+ if(typeof row.essential==='boolean'&&row.essential!==essentialSuggestion(row.title,row.category||category))fields.push('essential');
+ return fields;
 }
-export function reconcilePluggyRows(incoming,oldRows){
+function pluggyImportNormalizedKeys(row){
+ if(!row||typeof row.title!=='string'||!Number.isFinite(row.amount))return [];
+ const title=row.title.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+ if(!title)return [];
+ // Keep numeric boundaries: installment 1/2 must never become installment 12.
+ const numbers=JSON.stringify(row.title.match(/\p{N}+/gu)||[]);
+ return [...new Set([row.csvDate,row.date].filter(validDate))].map(date=>[date,title,numbers,cents(row.amount)].join('|'));
+}
+export function pluggyImportMatchRows(incoming,oldRows){
  const available=new Set(oldRows.map((_,index)=>index)),matches=new Array(incoming.length).fill(null),byId=new Map();
+ let matchedById=0,matchedExact=0,matchedNormalized=0;
  for(const [index,row] of oldRows.entries())if(pluggyImportId(row.importId)){if(!byId.has(row.importId))byId.set(row.importId,[]);byId.get(row.importId).push(index)}
  // Reserve ID matches first, so a fallback match cannot steal another row's edits.
- incoming.forEach((row,index)=>{const pool=byId.get(row.importId);const oldIndex=pool?.find(candidate=>available.has(candidate));if(oldIndex!==undefined){matches[index]=oldIndex;available.delete(oldIndex)}});
+ incoming.forEach((row,index)=>{const pool=byId.get(row.importId);const oldIndex=pool?.find(candidate=>available.has(candidate));if(oldIndex!==undefined){matches[index]=oldIndex;available.delete(oldIndex);matchedById++}});
  const byExact=new Map();
  for(const index of available)for(const key of pluggyImportExactKeys(oldRows[index])){if(!byExact.has(key))byExact.set(key,[]);byExact.get(key).push(index)}
- incoming.forEach((row,index)=>{if(matches[index]!==null)return;for(const key of pluggyImportExactKeys(row)){const oldIndex=byExact.get(key)?.find(candidate=>available.has(candidate));if(oldIndex!==undefined){matches[index]=oldIndex;available.delete(oldIndex);break}}});
+ incoming.forEach((row,index)=>{if(matches[index]!==null)return;for(const key of pluggyImportExactKeys(row)){const oldIndex=byExact.get(key)?.find(candidate=>available.has(candidate));if(oldIndex!==undefined){matches[index]=oldIndex;available.delete(oldIndex);matchedExact++;break}}});
+ // Cosmetic title differences are accepted only for a unique pair in both
+ // directions, on the same day and amount. Never infer a new stable identity.
+ const normalizedIndex=(rows,indices)=>{
+  const indexed=new Map();
+  for(const index of indices)for(const key of pluggyImportNormalizedKeys(rows[index])){
+   let bucket=indexed.get(key);if(!bucket){bucket={all:new Set(),withoutId:new Set(),byId:new Map()};indexed.set(key,bucket)}
+   const id=pluggyImportId(rows[index].importId);bucket.all.add(index);
+   if(!id)bucket.withoutId.add(index);
+   else{if(!bucket.byId.has(id))bucket.byId.set(id,new Set());bucket.byId.get(id).add(index)}
+  }
+  return indexed;
+ };
+ const candidates=(row,indexed)=>{
+  const found=new Set(),id=pluggyImportId(row.importId);
+  for(const key of pluggyImportNormalizedKeys(row)){
+   const bucket=indexed.get(key);if(!bucket)continue;
+   const pools=id?[bucket.withoutId,bucket.byId.get(id)]:[bucket.all];
+   for(const pool of pools)for(const index of pool||[]){found.add(index);if(found.size===2)return found}
+  }
+  return found;
+ };
+ const unmatchedIncoming=incoming.map((_,index)=>index).filter(index=>matches[index]===null);
+ const oldIndexByKey=normalizedIndex(oldRows,available),incomingIndexByKey=normalizedIndex(incoming,unmatchedIncoming);
+ // Both indexes describe the same frozen candidate graph. Saturating at two is
+ // enough to reject ambiguity without materializing a quadratic duplicate graph.
+ for(const index of unmatchedIncoming){
+  const oldCandidates=candidates(incoming[index],oldIndexByKey);if(oldCandidates.size!==1)continue;
+  const oldIndex=oldCandidates.values().next().value,reverseCandidates=candidates(oldRows[oldIndex],incomingIndexByKey);
+  if(reverseCandidates.size!==1||!reverseCandidates.has(index))continue;
+  matches[index]=oldIndex;available.delete(oldIndex);matchedNormalized++;
+ }
+ return {matches,unmatchedOldIndices:[...available],matchedById,matchedExact,matchedNormalized};
+}
+export function reconcilePluggyRows(incoming,oldRows){
+ const {matches,unmatchedOldIndices}=pluggyImportMatchRows(incoming,oldRows);
  const transactions=incoming.map((row,index)=>{
   const old=matches[index]===null?null:oldRows[matches[index]];
   if(!old)return {...row};
   return {...row,...(validDate(old.csvDate)?{date:old.date,csvDate:old.csvDate}:{}),...(old.description!==undefined?{description:old.description}:{}),...(typeof old.excludeFromGoal==='boolean'?{excludeFromGoal:old.excludeFromGoal}:{}),category:categories.includes(old.category)?old.category:row.category,essential:typeof old.essential==='boolean'?old.essential:row.essential};
  });
- return {transactions,unmatchedEditedCount:[...available].filter(index=>pluggyImportEdited(oldRows[index])).length};
+ return {transactions,unmatchedEditedCount:unmatchedOldIndices.filter(index=>pluggyImportEditedFields(oldRows[index]).length).length};
 }

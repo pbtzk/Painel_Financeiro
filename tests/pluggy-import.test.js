@@ -90,6 +90,6 @@ test('conciliação consome multiconjunto e reserva matches por ID antes do fall
 });
 test('edições sem par são relatadas e importId não muda fingerprint do CSV',async()=>{
  const plain=pluggyTestRow(),edited=pluggyTestRow({date:'2026-11-12',category:'Outros',essential:false}),annotated=pluggyTestRow({date:'2026-11-11',description:''});
- const result=reconcilePluggyRows([],[plain,edited,annotated]);assert.equal(result.unmatchedEditedCount,2);
+ const result=reconcilePluggyRows([],[plain,edited,annotated]);assert.equal(result.unmatchedEditedCount,1);
  assert.equal(await fingerprint([plain]),await fingerprint([{...plain,importId:'pluggy:account:provider'}]));assert.equal(plain.category,suggest(plain.title));assert.equal(plain.essential,essentialSuggestion(plain.title,plain.category));
 });
